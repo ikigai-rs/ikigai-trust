@@ -1,0 +1,1044 @@
+//! The names under `urn:iki:trust:` (the design's "Resource map"), and the check.
+
+use crate::id::{self, hex};
+use crate::sentence as say;
+use crate::set::{Kind, SetError, Signer, TrustSet};
+use crate::source::{self, Side};
+use crate::statement::{self, StatementError};
+use async_trait::async_trait;
+use ikigai_core::{
+    turtle_literal, ActionSpec, ArgRef, ArgSpec, ContentId, Description, Endpoint, EndpointSpace,
+    Error, Exact, Invocation, Iri, ReprType, Representation, Request, Result, UriTemplate, Verb,
+};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
+
+/// The golden thread of the whole set. Every answer here depends on it; a host that notices
+/// a hand edit cuts it, as a write through the store does.
+pub const SET_THREAD: &str = "urn:iki:trust:signer";
+/// Reading the trust set, its keys and the decoy.
+pub const CAP_READ: &str = "urn:cap:trust:read";
+/// Adding, updating and rotating a signer.
+pub const CAP_WRITE: &str = "urn:cap:trust:write";
+/// Removing a signer.
+pub const CAP_DELETE: &str = "urn:cap:trust:delete";
+/// Storing a statement.
+pub const CAP_STATEMENT_WRITE: &str = "urn:cap:trust:statement:write";
+/// The verification endpoint, asked through the kernel.
+pub const VERIFY: &str = "urn:sign:verify";
+/// The decoy template passed to `urn:sign:verify`; ikigai-sign appends the graph's
+/// algorithm.
+pub const DECOY_TEMPLATE: &str = "urn:iki:trust:decoy:algorithm:";
+/// A signer's key, by id.
+pub const KEY_PREFIX: &str = "urn:iki:trust:key:signer:";
+/// A signer entry, by id.
+pub const SIGNER_PREFIX: &str = "urn:iki:trust:signer:id:";
+
+/// The most bytes of each check argument; a bigger one is refused before it is read.
+const MAX_NAME: usize = 1024;
+const MAX_SIG: usize = 16 * 1024;
+const MAX_SMALL: usize = 2048;
+const MAX_DESCRIPTION: usize = 1024 * 1024;
+const MAX_ENTRY: usize = 16 * 1024;
+const MAX_VERDICT: usize = 64 * 1024;
+/// The first line of an application document's signed bytes.
+const APPLICATION_DOMAIN: &str = "ikigai-application-v1\n";
+
+/// Resolves a `dir:` path to its canonical form, or `None` when it does not exist.
+pub type Canonical = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Receives one line for the host's log.
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Where the host keeps the trust set's state. The space reaches nothing by itself: each of
+/// these is a name the host binds, and every read and write goes through the kernel under
+/// the grant the host gives this space's bindings.
+#[derive(Clone)]
+pub struct Store {
+    /// The trust-set file. `Source` answers its bytes, or `NotFound` when there is none.
+    /// `Sink` replaces the whole file atomically with the inline argument `content`, and
+    /// refuses with `Conflict` when the inline argument `if-version` is not the `sha256-`
+    /// digest of the bytes it holds.
+    pub set: Iri,
+    /// The decoy's public half as SPKI PEM, `<config home>/trust-decoy.pem`.
+    pub decoy: Iri,
+    /// The prefix of each stored statement's name: the statement's digest is appended.
+    /// `Source` and `Sink` as for `set`.
+    pub statements: String,
+    /// What the log calls the file, such as its path.
+    pub path: String,
+}
+
+/// How the host builds the trust space.
+#[derive(Clone)]
+pub struct Config {
+    /// Where the state lives.
+    pub store: Store,
+    /// The canonical path of a `dir:` source.
+    pub canonical: Canonical,
+    /// The host's log. Every refusal's cause goes here and nowhere else.
+    pub log: Log,
+}
+
+struct State {
+    config: Config,
+    /// The last set that parsed, for work already loaded (Decision 16).
+    last_good: Mutex<Option<TrustSet>>,
+}
+
+/// A handle on the space's state, for the host.
+#[derive(Clone)]
+pub struct Trust {
+    state: Arc<State>,
+}
+
+impl Trust {
+    /// The last trust set that parsed, if one has. Work already loaded keeps it while the file
+    /// does not parse; a new check never uses it.
+    pub fn last_good(&self) -> Option<TrustSet> {
+        self.state.last_good.lock().expect("last good").clone()
+    }
+}
+
+/// Build the trust space: the space to mount, and the host's handle on its state.
+///
+/// The host grants the prefix `urn:iki:trust:check:` [`CAP_READ`] and whatever its store
+/// needs to be read: the check's caller holds nothing, and the check reads the file, and
+/// `urn:sign:verify` the key and the decoy, under that grant. Every other name reaches the
+/// store under its caller's capability, so the store's Source should need [`CAP_READ`] and
+/// its Sink [`CAP_WRITE`] or [`CAP_DELETE`] (or [`CAP_STATEMENT_WRITE`] for statements).
+pub fn space(config: Config) -> (EndpointSpace, Trust) {
+    let state = Arc::new(State {
+        config,
+        last_good: Mutex::new(None),
+    });
+    let t = |s| UriTemplate::parse(s).expect("a constant template");
+    let space = EndpointSpace::new()
+        .bind(Exact::new(SET_THREAD), SetView(state.clone()))
+        .bind(
+            t("urn:iki:trust:signer:kind:{kind}"),
+            KindView(state.clone()),
+        )
+        .bind(t("urn:iki:trust:signer:id:{id}"), SignerAtom(state.clone()))
+        .bind(t("urn:iki:trust:key:signer:{id}"), KeyView(state.clone()))
+        .bind(
+            t("urn:iki:trust:decoy:algorithm:{algorithm}"),
+            Decoy(state.clone()),
+        )
+        .bind(
+            t("urn:iki:trust:statement:digest:{digest}"),
+            StatementAtom(state.clone()),
+        );
+    // The check is the template `urn:iki:trust:check:kind:{kind}`, bound once per kind by its
+    // exact name: core gives a host's grant only to an exact binding, and the check reads
+    // under that grant. Any other kind is unbound, so it names nothing.
+    let space = Kind::ALL.into_iter().fold(space, |space, kind| {
+        space.bind(
+            Exact::new(format!("urn:iki:trust:check:kind:{}", kind.word())),
+            Check(state.clone(), kind),
+        )
+    });
+    let space = space.named(ikigai_core::space_iri("trust"));
+    (space, Trust { state })
+}
+
+/// What reading the store found.
+enum Loaded {
+    /// A file that parsed.
+    Set(TrustSet),
+    /// No file.
+    Missing,
+    /// A file that cannot be read or does not parse, with the reason.
+    Broken(String),
+}
+
+/// Issue a request to the host's store: under this binding's grant where the host gave one
+/// (the check, whose caller holds nothing), or else under the caller's capability, which the
+/// kernel has already checked for the scope the name requires. Core gives grants to exact
+/// bindings only, so a template's endpoint has none.
+async fn through(inv: &Invocation<'_>, request: Request) -> Result<Representation> {
+    if inv.grant().is_some() {
+        inv.issue_granted(request).await
+    } else {
+        inv.issue(request).await
+    }
+}
+
+impl State {
+    fn log(&self, line: &str) {
+        (self.config.log)(line)
+    }
+
+    /// Read the file through the store. A parse refuses it whole.
+    async fn load(&self, inv: &Invocation<'_>) -> Loaded {
+        inv.depends_on(SET_THREAD);
+        let read = Request::new(Verb::Source, self.config.store.set.clone());
+        match through(inv, read).await {
+            Ok(answer) => match TrustSet::parse(&answer.bytes) {
+                Ok(set) => {
+                    *self.last_good.lock().expect("last good") = Some(set.clone());
+                    Loaded::Set(set)
+                }
+                Err(e) => Loaded::Broken(e.detail),
+            },
+            Err(Error::NotFound(_)) => Loaded::Missing,
+            Err(e) => Loaded::Broken(format!("it cannot be read: {e}")),
+        }
+    }
+
+    /// The set a check uses: the file's, or none, with the reason logged.
+    async fn for_check(&self, inv: &Invocation<'_>) -> Option<TrustSet> {
+        match self.load(inv).await {
+            Loaded::Set(set) => Some(set),
+            Loaded::Missing => {
+                self.log(&say::log_no_trust_set(&self.config.store.path));
+                None
+            }
+            Loaded::Broken(why) => {
+                self.log(&say::log_broken(&self.config.store.path, &why));
+                None
+            }
+        }
+    }
+
+    /// The set a read or a write uses, or the refusal for a file that does not parse.
+    async fn for_change(&self, inv: &Invocation<'_>) -> Result<TrustSet> {
+        match self.load(inv).await {
+            Loaded::Set(set) => Ok(set),
+            Loaded::Missing => Ok(TrustSet::empty()),
+            Loaded::Broken(why) => {
+                self.log(&say::log_broken(&self.config.store.path, &why));
+                Err(Error::Endpoint(say::file_broken()))
+            }
+        }
+    }
+
+    /// Write the whole file through the store, under the version it was read at.
+    async fn write(&self, inv: &Invocation<'_>, set: &TrustSet, read_at: &str) -> Result<()> {
+        let write = Request::new(Verb::Sink, self.config.store.set.clone())
+            .with_arg("content", ArgRef::Inline(set.render().into_bytes()))
+            .with_arg("if-version", ArgRef::Inline(read_at.as_bytes().to_vec()));
+        match through(inv, write).await {
+            Ok(_) => Ok(()),
+            Err(Error::Conflict(_)) => Err(Error::Conflict(say::write_conflict())),
+            Err(e) => {
+                self.log(&format!("The trust set could not be written: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Ask `urn:sign:verify`, in the mode that always completes the signature math, with the
+    /// decoy template for a key it cannot use. `key_id` is `None` for an absent id: then only
+    /// the decoy is passed. Every outcome but a `valid` verdict is false, and its cause logged.
+    async fn verify(
+        &self,
+        inv: &Invocation<'_>,
+        message: Vec<u8>,
+        sig: Vec<u8>,
+        key_id: Option<&str>,
+    ) -> bool {
+        let mut request = Request::new(Verb::Source, Iri::parse(VERIFY).expect("a constant IRI"))
+            .with_arg("in", ArgRef::Inline(message))
+            .with_arg("sig", ArgRef::Inline(sig))
+            .with_arg("mode", ArgRef::Inline(b"complete".to_vec()))
+            .with_arg("format", ArgRef::Inline(b"json".to_vec()))
+            .with_arg("decoy", ArgRef::Inline(DECOY_TEMPLATE.as_bytes().to_vec()));
+        if let Some(id) = key_id {
+            request = request.with_arg(
+                "key",
+                ArgRef::Inline(format!("{KEY_PREFIX}{id}").into_bytes()),
+            );
+        }
+        // Under the authority the host delegated to this binding, never the caller's.
+        match inv.issue_granted(request).await {
+            Ok(answer) => {
+                let verdict = (answer.bytes.len() <= MAX_VERDICT)
+                    .then(|| serde_json::from_slice::<serde_json::Value>(&answer.bytes).ok())
+                    .flatten();
+                let valid = verdict
+                    .as_ref()
+                    .and_then(|v| v.get("outcome"))
+                    .and_then(|o| o.as_str())
+                    == Some("valid");
+                if !valid {
+                    let text = verdict
+                        .as_ref()
+                        .and_then(|v| v.get("text"))
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| say::echo(&String::from_utf8_lossy(&answer.bytes)));
+                    self.log(&format!("urn:sign:verify did not answer valid: {text}"));
+                }
+                valid
+            }
+            Err(e) => {
+                self.log(&format!("urn:sign:verify refused: {e}"));
+                false
+            }
+        }
+    }
+}
+
+fn text(media: &str, body: impl Into<Vec<u8>>) -> Representation {
+    Representation::new(ReprType::new(media).with_param("charset", "utf-8"), body)
+}
+
+fn invalid(name: &str, detail: String) -> Error {
+    Error::InvalidArgument {
+        name: name.to_string(),
+        detail,
+    }
+}
+
+fn denied(sentence: String) -> Error {
+    Error::Denied(sentence.into())
+}
+
+/// The second line of a capability the kernel already enforced before dispatch.
+fn require(inv: &Invocation<'_>, cap: &str) -> Result<()> {
+    if inv.capability.allows(cap) {
+        Ok(())
+    } else {
+        Err(Error::Denied(ikigai_core::Denial::lacking(
+            format!("This needs the {cap} capability."),
+            vec![cap.to_string()],
+        )))
+    }
+}
+
+/// An optional inline argument, refused before it is read when it is over `max` bytes.
+fn arg<'a>(inv: &'a Invocation<'_>, name: &str, max: usize) -> Result<Option<&'a [u8]>> {
+    match inv.optional_arg(name)? {
+        Some(bytes) if bytes.len() > max => Err(invalid(
+            name,
+            format!("The {name} argument is more than {max} bytes."),
+        )),
+        other => Ok(other),
+    }
+}
+
+/// An optional inline UTF-8 argument, bounded.
+fn arg_str<'a>(inv: &'a Invocation<'_>, name: &str, max: usize) -> Result<Option<&'a str>> {
+    match arg(inv, name, max)? {
+        None => Ok(None),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| invalid(name, format!("The {name} argument is not text."))),
+    }
+}
+
+/// Refuse any argument outside `allowed`, before anything is read.
+fn only(inv: &Invocation<'_>, allowed: &[&str], what: &str) -> Result<()> {
+    for name in inv.request.args.keys() {
+        if !allowed.contains(&name.as_str()) {
+            return Err(invalid(
+                name,
+                format!(
+                    "{} is not an argument of {what}, which takes {}.",
+                    say::echo(name),
+                    allowed.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A required argument for the check, missing: `InvalidArgument` on it.
+fn needed<T>(value: Option<T>, name: &str, kind: Kind) -> Result<T> {
+    value.ok_or_else(|| {
+        invalid(
+            name,
+            format!(
+                "The check for {} needs the {name} argument.",
+                kind.with_article()
+            ),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// The check.
+// ---------------------------------------------------------------------------------------
+
+/// `urn:iki:trust:check:kind:{kind}`, for one kind.
+struct Check(Arc<State>, Kind);
+
+#[async_trait]
+impl Endpoint for Check {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        match self.1 {
+            Kind::Application => self.application(inv).await,
+            kind => self.statement(inv, kind).await,
+        }
+    }
+
+    fn name(&self) -> &str {
+        "check"
+    }
+
+    fn describe(&self) -> Description {
+        let input = |name: &str, summary: &str| ArgSpec::new(name).summary(summary).optional();
+        Description::new("check")
+            .title("Check a signature against this host's trust set")
+            .summary(
+                "Answers whether this host accepts signed work: a bundle, a script or an \
+                 arrangement through its signed statement, or an application document through \
+                 its signature. It answers the accepted record, or refuses with one sentence. \
+                 Before a signature verifies, every refusal about the trust set is the same \
+                 sentence, and the reason goes to the host's log.",
+            )
+            .verb(Verb::Source)
+            .input(input("name", "the name the work is being loaded under"))
+            .input(input("statement", "the signed statement's bytes"))
+            .input(input("sig", "the statement's signature graph"))
+            .input(input(
+                "source",
+                "where the content was fetched from: dir:, url: or git:",
+            ))
+            .input(input(
+                "digest",
+                "the content digest computed from the fetched bytes",
+            ))
+            .input(input("description", "a bundle's description bytes"))
+            .input(input(
+                "form",
+                "an arrangement's written form: outline, sexpr, turtle or jsonld",
+            ))
+            .input(input("signer", "an application document's signer id"))
+            .input(input(
+                "algorithm",
+                "an application document's signature algorithm",
+            ))
+            .input(input("value", "an application document's signature value"))
+            .input(input("in", "an application document's signed bytes"))
+            .output("application/json")
+    }
+}
+
+impl Check {
+    /// Bundles, scripts and arrangements: the steps of "Verification", in order.
+    async fn statement(&self, inv: &Invocation<'_>, kind: Kind) -> Result<Representation> {
+        let state = &self.0;
+        let mut allowed = vec!["name", "statement", "sig", "source", "digest"];
+        match kind {
+            Kind::Bundle => allowed.push("description"),
+            Kind::Arrangement => allowed.push("form"),
+            _ => {}
+        }
+        only(
+            inv,
+            &allowed,
+            &format!("the check for {}", kind.with_article()),
+        )?;
+        let name = needed(arg_str(inv, "name", MAX_NAME)?, "name", kind)?;
+        if !statement::is_name(kind, name) {
+            return Err(invalid("name", say::bad_name(name, kind)));
+        }
+        // Step 1: a signature, usable as text.
+        let sig = match inv.optional_arg("sig")? {
+            None | Some([]) => return Err(denied(say::missing_signature(name))),
+            Some(sig) if sig.len() > MAX_SIG || std::str::from_utf8(sig).is_err() => {
+                return Err(invalid("sig", say::sig_unusable(name)))
+            }
+            Some(sig) => sig,
+        };
+        // Step 2: parse the statement.
+        let bytes = arg(inv, "statement", statement::MAX_STATEMENT).map_err(|_| {
+            invalid(
+                "statement",
+                say::malformed_statement(name, "it is too large"),
+            )
+        })?;
+        let bytes = needed(bytes, "statement", kind)?;
+        let st = match statement::parse(bytes) {
+            Ok(st) => st,
+            Err(StatementError::Malformed(what)) => {
+                return Err(invalid("statement", say::malformed_statement(name, &what)))
+            }
+            Err(StatementError::BadName(bad)) => {
+                return Err(invalid("name", say::bad_name(&bad, kind)))
+            }
+        };
+        // Step 3: the domain line is for this kind.
+        if st.kind != kind {
+            return Err(invalid("statement", say::other_kind(name, st.kind, kind)));
+        }
+        // The rest of the caller's own input, before the trust set is consulted.
+        let source_text = needed(arg_str(inv, "source", source::MAX_SOURCE)?, "source", kind)?;
+        let checked = source::parse(source_text, Side::Checked)
+            .map_err(|_| invalid("source", say::bad_source(name)))?;
+        let digest = needed(arg_str(inv, "digest", MAX_SMALL)?, "digest", kind)?;
+        let description = match kind {
+            Kind::Bundle => Some(needed(
+                arg(inv, "description", MAX_DESCRIPTION)?,
+                "description",
+                kind,
+            )?),
+            _ => None,
+        };
+        let form = match kind {
+            Kind::Arrangement => Some(needed(arg_str(inv, "form", MAX_SMALL)?, "form", kind)?),
+            _ => None,
+        };
+
+        // Steps 4 and 5: one verification, real or decoy, and one sentence for every failure.
+        let set = state.for_check(inv).await;
+        let entry: Option<Signer> = set
+            .as_ref()
+            .and_then(|s| s.signers.get(&st.signer).cloned());
+        let valid = state
+            .verify(
+                inv,
+                bytes.to_vec(),
+                sig.to_vec(),
+                entry.as_ref().map(|e| e.id.as_str()),
+            )
+            .await;
+        let entry = match (entry, valid) {
+            (Some(entry), true) => entry,
+            (None, _) => {
+                state.log(&format!(
+                    "{} is not in the trust set, so {} was refused.",
+                    st.signer,
+                    say::echo(name)
+                ));
+                return Err(denied(say::not_accepted(&st.signer)));
+            }
+            (Some(_), false) => return Err(denied(say::not_accepted(&st.signer))),
+        };
+
+        // Step 6: kind, source and publisher, now that the signature verified.
+        if !entry.kinds.contains(&kind) {
+            return Err(denied(say::untrusted_kind(&entry.id, name)));
+        }
+        let canonical = &*state.config.canonical;
+        if !entry
+            .normalized
+            .iter()
+            .any(|e| source::matches(e, &checked, canonical))
+        {
+            return Err(denied(say::untrusted_source(&entry.id, source_text, name)));
+        }
+        if st.publisher != entry.publisher {
+            return Err(denied(say::publisher_mismatch(name, &entry.id)));
+        }
+        // Step 7: the name asked for.
+        if st.name != name {
+            return Err(invalid("name", say::name_mismatch(name)));
+        }
+        // Step 8: the content, compared as written.
+        if digest != st.digest {
+            return Err(invalid(
+                "digest",
+                say::digest_mismatch(name, source_text, digest, &st.digest),
+            ));
+        }
+        let mut description_digest = None;
+        if let (Some(bytes), Some(claimed)) = (description, &st.description) {
+            let actual = format!("blake3:{}", hex(ContentId::of(bytes).as_bytes()));
+            if actual != *claimed {
+                return Err(invalid(
+                    "description",
+                    say::description_mismatch(name, &actual, claimed),
+                ));
+            }
+            description_digest = Some(actual);
+        }
+        if let (Some(given), Some(signed)) = (form, &st.form) {
+            if given != signed {
+                return Err(invalid("form", say::form_mismatch(name)));
+            }
+        }
+        // Step 9: the record.
+        let record = serde_json::json!({
+            "kind": kind.word(),
+            "name": st.name,
+            "digest": st.digest,
+            "statement": id::sha256_name(bytes),
+            "signer": entry.id,
+            "publisher": entry.publisher,
+            "ceiling": st.ceiling,
+            "description": description_digest,
+            "form": st.form,
+            "signer-ceiling": entry.ceiling,
+            "replaces": entry.replaces,
+        });
+        Ok(json(record))
+    }
+
+    /// Application documents: core's signed bytes, the graph built here, one verify.
+    async fn application(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let state = &self.0;
+        let kind = Kind::Application;
+        only(
+            inv,
+            &["name", "signer", "algorithm", "value", "in", "source"],
+            "the check for an application document",
+        )?;
+        let name = needed(arg_str(inv, "name", MAX_NAME)?, "name", kind)?;
+        if !statement::is_application_name(name) {
+            return Err(invalid("name", say::bad_name(name, kind)));
+        }
+        let signed = arg(inv, "in", MAX_SMALL)
+            .map_err(|_| invalid("in", say::not_application_form(name)))?;
+        let signed = needed(signed, "in", kind)?;
+        if !is_application_form(signed, name) {
+            return Err(invalid("in", say::not_application_form(name)));
+        }
+        let signer = needed(arg_str(inv, "signer", MAX_SMALL)?, "signer", kind)?;
+        let value = match inv.optional_arg("value")? {
+            None | Some([]) => return Err(denied(say::missing_signature(name))),
+            Some(v) if v.len() > MAX_SMALL || std::str::from_utf8(v).is_err() => {
+                return Err(invalid("value", say::sig_unusable(name)))
+            }
+            Some(v) => std::str::from_utf8(v).expect("checked above"),
+        };
+        let algorithm = needed(arg_str(inv, "algorithm", MAX_SMALL)?, "algorithm", kind)?;
+        let source_text = needed(arg_str(inv, "source", source::MAX_SOURCE)?, "source", kind)?;
+        let checked = source::parse(source_text, Side::Checked)
+            .map_err(|_| invalid("source", say::bad_source(name)))?;
+        // Only ed25519 maps to ikigai-sign's Ed25519; any other answers at once, before the
+        // trust set is consulted, the same for every id.
+        if algorithm != "ed25519" {
+            state.log(&format!(
+                "The application check for {} named the algorithm {}, which is not ed25519.",
+                say::echo(name),
+                say::echo(algorithm)
+            ));
+            return Err(denied(say::not_accepted(signer)));
+        }
+        let graph = application_graph(value, signed);
+
+        // Step 4. An entry not trusted for application is treated as absent and gets the
+        // decoy (review finding 1): its key need not be Ed25519, and a key ikigai-sign cannot
+        // use for this graph would answer in a different time than the decoy does.
+        let set = state.for_check(inv).await;
+        let entry = set
+            .as_ref()
+            .and_then(|s| s.signers.get(signer))
+            .filter(|e| e.kinds.contains(&kind))
+            .cloned();
+        let valid = state
+            .verify(
+                inv,
+                signed.to_vec(),
+                graph.into_bytes(),
+                entry.as_ref().map(|e| e.id.as_str()),
+            )
+            .await;
+        let entry = match (entry, valid) {
+            (Some(entry), true) => entry,
+            (None, _) => {
+                state.log(&format!(
+                    "{} is not in the trust set for application documents, so {} was refused.",
+                    say::echo(signer),
+                    say::echo(name)
+                ));
+                return Err(denied(say::not_accepted(signer)));
+            }
+            (Some(_), false) => return Err(denied(say::not_accepted(signer))),
+        };
+        let canonical = &*state.config.canonical;
+        if !entry
+            .normalized
+            .iter()
+            .any(|e| source::matches(e, &checked, canonical))
+        {
+            return Err(denied(say::untrusted_source(&entry.id, source_text, name)));
+        }
+        Ok(json(serde_json::json!({
+            "kind": kind.word(),
+            "name": name,
+            "signer": entry.id,
+            "publisher": entry.publisher,
+        })))
+    }
+}
+
+/// `"ikigai-application-v1\n" ‖ name ‖ "\n" ‖ b3: and 64 lowercase hex digits`, and nothing
+/// after.
+fn is_application_form(signed: &[u8], name: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(signed) else {
+        return false;
+    };
+    text.strip_prefix(APPLICATION_DOMAIN)
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .is_some_and(|digest| id::is_tagged_hex(digest, "b3:"))
+}
+
+/// ikigai-sign's signature graph for an application document, built from the caller's
+/// arguments only: one node, named as ikigai-sign names its own, the algorithm mapped, the
+/// value unchanged, and no `sig:signer`. The same bytes for every signer id.
+pub fn application_graph(value: &str, signed: &[u8]) -> String {
+    let node = format!("urn:sign:sha256:{}", hex(&Sha256::digest(value.as_bytes())));
+    let hash = format!("sha256:{}", hex(&Sha256::digest(signed)));
+    format!(
+        "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+         @prefix sig: <https://ikigai-rs.dev/ns/sign#> .\n\
+         <{node}> rdf:type sig:Signature .\n\
+         <{node}> sig:algorithm \"Ed25519\" .\n\
+         <{node}> sig:value {} .\n\
+         <{node}> sig:contentHash \"{hash}\" .\n",
+        turtle_literal(value)
+    )
+}
+
+fn json(value: serde_json::Value) -> Representation {
+    text("application/json", value.to_string().into_bytes())
+        .cacheable()
+        .depends_on(SET_THREAD)
+}
+
+// ---------------------------------------------------------------------------------------
+// The set and its views.
+// ---------------------------------------------------------------------------------------
+
+/// The text face of a list of signers: the version, then one id per line.
+fn list(version: &str, ids: impl Iterator<Item = String>) -> Representation {
+    let mut out = format!("version {version}\n");
+    for id in ids {
+        out.push_str(&format!("signer {id}\n"));
+    }
+    text("text/plain", out).cacheable().depends_on(SET_THREAD)
+}
+
+fn read_description(name: &str, title: &str, summary: &str) -> Description {
+    Description::new(name)
+        .title(title)
+        .summary(summary)
+        .verb(Verb::Source)
+        .action(ActionSpec::new(Verb::Source).requires(CAP_READ))
+        .output("text/plain")
+}
+
+/// `urn:iki:trust:signer`.
+struct SetView(Arc<State>);
+
+#[async_trait]
+impl Endpoint for SetView {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        require(inv, CAP_READ)?;
+        let set = self.0.for_change(inv).await?;
+        Ok(list(&set.version, set.signers.keys().cloned()))
+    }
+    fn name(&self) -> &str {
+        "signer"
+    }
+    fn describe(&self) -> Description {
+        read_description(
+            "signer",
+            "The trust set",
+            "The signers this host trusts: the set's version, then one signer id per line.",
+        )
+    }
+}
+
+/// `urn:iki:trust:signer:kind:{kind}`.
+struct KindView(Arc<State>);
+
+#[async_trait]
+impl Endpoint for KindView {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        require(inv, CAP_READ)?;
+        let word = inv.bindings.get("kind").unwrap_or_default();
+        let kind = Kind::from_word(word)
+            .ok_or_else(|| Error::NotFound(format!("There is no kind {}.", say::echo(word))))?;
+        let set = self.0.for_change(inv).await?;
+        Ok(list(&set.version, set.for_kind(kind).map(|s| s.id.clone())))
+    }
+    fn name(&self) -> &str {
+        "signer-kind"
+    }
+    fn describe(&self) -> Description {
+        read_description(
+            "signer-kind",
+            "The signers trusted for one kind",
+            "The set's version, then one signer id per line, for one kind of work.",
+        )
+    }
+}
+
+/// The `{id}` binding, which must be a signer id or names nothing.
+fn bound_id(inv: &Invocation<'_>) -> Result<String> {
+    let id = inv.bindings.get("id").unwrap_or_default();
+    if id::is_signer_id(id) {
+        Ok(id.to_string())
+    } else {
+        Err(Error::NotFound(say::not_present(id)))
+    }
+}
+
+/// `urn:iki:trust:signer:id:{id}`: Source, Sink (add or update) and Delete.
+struct SignerAtom(Arc<State>);
+
+#[async_trait]
+impl Endpoint for SignerAtom {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let id = bound_id(inv)?;
+        match inv.request.verb {
+            Verb::Source => {
+                require(inv, CAP_READ)?;
+                let set = self.0.for_change(inv).await?;
+                let signer = set
+                    .signers
+                    .get(&id)
+                    .ok_or_else(|| Error::NotFound(say::not_present(&id)))?;
+                Ok(text("application/toml", signer.render_table(""))
+                    .cacheable()
+                    .depends_on(SET_THREAD))
+            }
+            Verb::Sink => {
+                require(inv, CAP_WRITE)?;
+                self.sink(inv, &id).await
+            }
+            Verb::Delete => {
+                require(inv, CAP_DELETE)?;
+                only(inv, &["if-version"], "a removal")?;
+                let if_version = arg_str(inv, "if-version", MAX_SMALL)?;
+                let mut set = self.0.for_change(inv).await?;
+                let read_at = set.version.clone();
+                if !set.signers.contains_key(&id) {
+                    inv.nothing_written();
+                    return Err(Error::NotFound(say::not_present(&id)));
+                }
+                if if_version.is_some_and(|v| v != read_at) {
+                    inv.nothing_written();
+                    return Err(Error::Conflict(say::write_conflict()));
+                }
+                set.signers.remove(&id);
+                self.0.write(inv, &set, &read_at).await?;
+                self.0.log(&format!("{id} was removed from the trust set."));
+                Ok(text("text/plain", format!("removed {id}\n")))
+            }
+            _ => Err(Error::InvalidArgument {
+                name: "verb".into(),
+                detail: "A signer is read, written or removed.".into(),
+            }),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "signer-id"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("signer-id")
+            .title("One signer in the trust set")
+            .summary(
+                "One signer entry: its key, publisher, kinds, sources, ceiling and replaces, as \
+                 TOML. A Sink adds it, or with if-version changes it; a Delete removes it.",
+            )
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .verb(Verb::Delete)
+            .action(ActionSpec::new(Verb::Source).requires(CAP_READ))
+            .action(
+                ActionSpec::new(Verb::Sink)
+                    .requires(CAP_WRITE)
+                    .input(
+                        ArgSpec::new("entry")
+                            .summary("the entry, as the fields of one TOML signer table"),
+                    )
+                    .input(
+                        ArgSpec::new("if-version")
+                            .summary("the set's version the change was made from")
+                            .optional(),
+                    ),
+            )
+            .action(
+                ActionSpec::new(Verb::Delete).requires(CAP_DELETE).input(
+                    ArgSpec::new("if-version")
+                        .summary("the set's version the removal was decided from")
+                        .optional(),
+                ),
+            )
+            .output("application/toml")
+    }
+}
+
+impl SignerAtom {
+    async fn sink(&self, inv: &Invocation<'_>, id: &str) -> Result<Representation> {
+        only(inv, &["entry", "if-version"], "a signer write")?;
+        let entry_text = arg_str(inv, "entry", MAX_ENTRY)?
+            .ok_or_else(|| Error::MissingArgument("entry".into()))?;
+        let if_version = arg_str(inv, "if-version", MAX_SMALL)?;
+        let signer = Signer::parse_entry(entry_text).map_err(|e: SetError| {
+            inv.nothing_written();
+            match e.sentence {
+                Some(sentence) => invalid(e.field, sentence),
+                None => invalid(e.field, say::bad_entry(e.field, &e.detail)),
+            }
+        })?;
+        if signer.id != id {
+            inv.nothing_written();
+            return Err(invalid("id", say::id_mismatch(id, &signer.id)));
+        }
+        let mut set = self
+            .0
+            .for_change(inv)
+            .await
+            .inspect_err(|_| inv.nothing_written())?;
+        let read_at = set.version.clone();
+        if if_version.is_some_and(|v| v != read_at) {
+            inv.nothing_written();
+            return Err(Error::Conflict(say::write_conflict()));
+        }
+        if set.signers.contains_key(id) && if_version.is_none() {
+            inv.nothing_written();
+            return Err(Error::Conflict(say::already_present(id)));
+        }
+        set.signers.insert(id.to_string(), signer.clone());
+        self.0.write(inv, &set, &read_at).await?;
+        self.0.log(&format!("{id} was written to the trust set."));
+        Ok(text("application/toml", signer.render_table("")))
+    }
+}
+
+/// `urn:iki:trust:key:signer:{id}`.
+struct KeyView(Arc<State>);
+
+#[async_trait]
+impl Endpoint for KeyView {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        require(inv, CAP_READ)?;
+        let id = bound_id(inv)?;
+        let set = self.0.for_change(inv).await?;
+        let signer = set
+            .signers
+            .get(&id)
+            .ok_or_else(|| Error::NotFound(say::not_present(&id)))?;
+        Ok(text(
+            "application/x-pem-file",
+            signer.key.trim().to_string() + "\n",
+        )
+        .cacheable()
+        .depends_on(SET_THREAD))
+    }
+    fn name(&self) -> &str {
+        "key-signer"
+    }
+    fn describe(&self) -> Description {
+        read_description(
+            "key-signer",
+            "A trusted signer's public key",
+            "The signer's public key as SPKI PEM, to pass to urn:sign:verify as its key.",
+        )
+        .output("application/x-pem-file")
+    }
+}
+
+/// `urn:iki:trust:decoy:algorithm:{algorithm}`. Format 1 serves `ed25519` only.
+struct Decoy(Arc<State>);
+
+#[async_trait]
+impl Endpoint for Decoy {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        require(inv, CAP_READ)?;
+        let algorithm = inv.bindings.get("algorithm").unwrap_or_default();
+        if algorithm != "ed25519" {
+            return Err(Error::NotFound(format!(
+                "This host has no decoy key for {}.",
+                say::echo(algorithm)
+            )));
+        }
+        let answer = through(
+            inv,
+            Request::new(Verb::Source, self.0.config.store.decoy.clone()),
+        )
+        .await?;
+        Ok(text("application/x-pem-file", answer.bytes).cacheable())
+    }
+    fn name(&self) -> &str {
+        "decoy-algorithm"
+    }
+    fn describe(&self) -> Description {
+        read_description(
+            "decoy-algorithm",
+            "The decoy public key",
+            "A public key this host never trusts, whose private half was discarded; the \
+             check verifies against it for a signer that is not in the trust set.",
+        )
+        .output("application/x-pem-file")
+    }
+}
+
+/// `urn:iki:trust:statement:digest:{digest}`: write-once, content-addressed.
+struct StatementAtom(Arc<State>);
+
+#[async_trait]
+impl Endpoint for StatementAtom {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let digest = inv.bindings.get("digest").unwrap_or_default();
+        if !id::is_tagged_hex(digest, "sha256-") {
+            return Err(Error::NotFound(format!(
+                "There is no statement {}.",
+                say::echo(digest)
+            )));
+        }
+        let at =
+            Iri::parse(format!("{}{digest}", self.0.config.store.statements)).map_err(|e| {
+                Error::Endpoint(format!("the statement store's name is not an IRI: {e}"))
+            })?;
+        match inv.request.verb {
+            Verb::Source => {
+                let answer = through(inv, Request::new(Verb::Source, at)).await?;
+                Ok(text("text/plain", answer.bytes).cacheable())
+            }
+            Verb::Sink => {
+                require(inv, CAP_STATEMENT_WRITE)?;
+                only(inv, &["content"], "a statement write")?;
+                let bytes = arg(inv, "content", statement::MAX_STATEMENT)?
+                    .ok_or_else(|| Error::MissingArgument("content".into()))?;
+                if id::sha256_name(bytes) != digest {
+                    inv.nothing_written();
+                    return Err(invalid(
+                        "content",
+                        format!(
+                            "These bytes are not the statement {digest}: their digest differs."
+                        ),
+                    ));
+                }
+                if through(inv, Request::new(Verb::Source, at.clone()))
+                    .await
+                    .is_ok()
+                {
+                    inv.nothing_written();
+                    return Ok(text("text/plain", bytes.to_vec()));
+                }
+                through(
+                    inv,
+                    Request::new(Verb::Sink, at)
+                        .with_arg("content", ArgRef::Inline(bytes.to_vec())),
+                )
+                .await?;
+                Ok(text("text/plain", bytes.to_vec()))
+            }
+            _ => Err(invalid(
+                "verb",
+                "A statement is read or written once.".into(),
+            )),
+        }
+    }
+    fn name(&self) -> &str {
+        "statement-digest"
+    }
+    fn describe(&self) -> Description {
+        Description::new("statement-digest")
+            .title("A signed statement")
+            .summary("One statement, named by the SHA-256 of its bytes. Written once.")
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .action(ActionSpec::new(Verb::Source))
+            .action(
+                ActionSpec::new(Verb::Sink)
+                    .requires(CAP_STATEMENT_WRITE)
+                    .input(ArgSpec::new("content").summary("the statement's bytes")),
+            )
+            .output("text/plain")
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_send(_: &Check) {}

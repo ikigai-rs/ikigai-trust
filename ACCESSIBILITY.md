@@ -14,14 +14,14 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Field | Value |
 |---|---|
 | Project | ikigai-trust: a Rust library that says whose signatures a host accepts, under urn:iki:trust: |
-| Published at | not published: a scaffold |
+| Published at | not published |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-trust/issues/new) |
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-trust/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
 | Last reviewed | 2026-12-27 |
-| Next review | when the crate first emits an error sentence, a face or a description |
+| Next review | when a sentence, a face or a command's output changes |
 
 ## Commitment
 
@@ -35,15 +35,24 @@ what has not been tested.
 
 ### In scope
 
-Nothing yet. The repository is a scaffold: the crate has no functions. As it adds output
-people read, each kind is listed here with its form and its test:
+Everything below is in `crates/ikigai-trust/src/sentence.rs` unless named otherwise, and is
+pinned by the tests in `crates/ikigai-trust/tests/design.rs`.
 
-- the sentences that refuse (a signature this host does not accept, a trust file that does not
-  parse, a signer already present), and the log lines that give an operator the reason;
-- the text faces of its names (the trust set, one signer, a signer's key);
-- the output of its commands (a signer's id, the list of signers, the report of what a removal
-  unloads);
-- each endpoint's own description, which a client shows as help.
+- **The refusal sentences**, one per condition in the design's refusal table, plus two this
+  crate adds: a key that is not Ed25519 for an application entry, and a change refused because
+  the file does not parse. Test: `refusal_sentences_name_the_refused_input_and_carry_no_markdown`,
+  and each numbered design test compares the whole sentence.
+- **The log lines** that give an operator the reason: no trust set at a path, a file refused
+  whole and why, an unknown signer, a verdict that was not valid. Tests 1, 2, 7 and 17.
+- **Text faces**: `urn:iki:trust:signer` and `…:signer:kind:{kind}` answer `version` and one
+  `signer {id}` per line; one signer is its TOML table; a key is PEM. The check answers JSON.
+- **Command output** (`src/command.rs`): `trust id` prints the id alone; `add`, `rotate` and
+  `remove` print one sentence; `list` prints one signer per line, its kinds joined in words
+  ("bundle and script"). Tests `rotation_accepts_both_keys_until_the_old_is_removed`,
+  `trust_id_prints_the_id_from_the_key_alone`.
+- **Each endpoint's description** (`src/space.rs`), which a client shows as help.
+- Sender text in a sentence (a name, a source, an id) has control and format characters
+  removed, bidirectional overrides included, and is cut at 128 characters with an ellipsis.
 
 ### Not currently in scope
 
@@ -59,18 +68,25 @@ terminal control characters from untrusted input; American English.
 
 ## Conformance status
 
-No conformance claim. There is no output to evaluate yet.
+No conformance claim. The sentences are pinned by tests; no person has read them with
+assistive technology.
 
 ## Evidence
 
 | Check | Result | Evidence |
 |---|---|---|
-| Refusal sentences pinned by tests | Blocked | the crate emits no refusal yet |
-| Text faces read by a screen reader | Blocked | no face exists yet; no screen-reader session has been run |
+| Refusal sentences pinned by tests | Pass | `tests/design.rs`: every numbered test compares the whole sentence; `refusal_sentences_name_the_refused_input_and_carry_no_markdown` checks each names its input, has no backtick and ends with a period |
+| No meaning in color, symbols or alignment | Pass | the sentences and faces are plain text with no color or terminal control; `list` joins kinds in words. Checked by reading `src/sentence.rs` and `src/command.rs` |
+| Sender text cannot inject control or bidirectional characters | Pass | `sentence::echo`, pinned in `refusal_sentences_name_the_refused_input_and_carry_no_markdown` |
+| Text faces read by a screen reader | Blocked | no screen-reader session has been run |
+| Command output in a real terminal | Blocked | the commands are functions; no host binary prints them yet |
 
 ## Known limitations
 
-None known, because nothing is emitted yet.
+- A signer id is 71 characters of hex. Read aloud it is long, and a list of signers repeats
+  it once per line. The publisher name beside it is the part a person recognizes.
+- The check's accepted answer is JSON, for programs; a host that shows it to a person
+  renders it.
 
 ## Contributor requirements
 
@@ -97,6 +113,7 @@ output people read.
 ### Change history
 
 - 2026-12-27: first version, for the scaffold.
+- 2026-12-27: the trust set's sentences, faces, commands and descriptions are in scope.
 
 ## References
 
