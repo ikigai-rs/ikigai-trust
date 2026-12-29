@@ -1,27 +1,37 @@
-//! The host a test builds: an in-memory store, a stand-in `urn:sign:verify` and a kernel.
+//! The host a test builds: an in-memory store, `urn:sign:verify` and a kernel.
 //!
-//! The stand-in follows the contract of ikigai-sign's open pull request 40 (ledger #5318),
-//! which is not merged or published: `mode=complete`, `decoy={template}`, `format=json`, and
-//! `key` optional when a decoy is given. It does real Ed25519 math with `ed25519-dalek` and
-//! counts the verifications it completes. Keys are generated in each test, never committed.
-#![allow(dead_code)]
+//! `urn:sign:verify` is either the published ikigai-sign 0.7.2 ([`Rig::real`]), for every
+//! algorithm, or a stand-in ([`Rig::new`]) that follows the same contract (`mode=complete`,
+//! `decoy={template}`, `format=json`, and `key` optional when a decoy is given) for Ed25519
+//! only, does real Ed25519 math with `ed25519-dalek`, and counts the verifications it
+//! completes, which the published crate does not expose. Keys are generated in each test,
+//! never committed.
+#![allow(
+    dead_code,
+    reason = "each test binary uses a different part of this module, and a helper one binary \
+              does not use would otherwise warn there"
+)]
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, DecodePublicKey, EncodePublicKey};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use ikigai_core::{
-    ArgRef, Capability, Error, Exact, FnEndpoint, Invocation, Iri, Kernel, ReprType,
+    ArgRef, Capability, Error, Exact, Fallback, FnEndpoint, Invocation, Iri, Kernel, ReprType,
     Representation, Request, Result, UriTemplate, Verb,
 };
-use ikigai_trust::space::CAP_READ;
+use ikigai_trust::space::{CAP_DELETE, CAP_READ, CAP_WRITE, SET_THREAD};
 use ikigai_trust::{Config, Store, Trust};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 pub const SET: &str = "urn:test:store:trust-set";
-pub const DECOY: &str = "urn:test:store:trust-decoy";
+pub const DECOY: &str = "urn:test:store:trust-decoy:";
+/// A name outside the trust space whose answer depends on `urn:iki:trust:signer` alone.
+pub const DEPENDENT: &str = "urn:test:dependent";
+/// Where a test's private keys are bound, for `urn:sign:sign`.
+pub const PRIVATE: &str = "urn:test:private:";
 pub const STATEMENTS: &str = "urn:test:store:statement:";
 
 /// What the stand-in saw on one request.
@@ -34,7 +44,20 @@ pub struct Seen {
 pub struct Host {
     pub file: Mutex<Option<Vec<u8>>>,
     pub statements: Mutex<BTreeMap<String, Vec<u8>>>,
-    pub decoy: Mutex<Vec<u8>>,
+    /// The decoys, by algorithm (`ed25519`, `es256`, `ml-dsa-65`, `ed25519+ml-dsa-65`).
+    pub decoys: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Private keys a test signs with, by the name after [`PRIVATE`].
+    pub private: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// How many times the dependent endpoint computed.
+    pub dependent: Mutex<u32>,
+    /// How many times the store's Source answered.
+    pub store_reads: Mutex<u32>,
+    /// When set, the store's Source answers this error text instead of the file.
+    pub fail_reads: Mutex<Option<String>>,
+    /// Each `if-version` the store's Sink was given.
+    pub if_versions: Mutex<Vec<String>>,
+    /// How many times each decoy was read from the store.
+    pub decoy_reads: Mutex<BTreeMap<String, u32>>,
     pub log: Mutex<Vec<String>>,
     pub verifies: Mutex<Vec<Seen>>,
     pub verifications: Mutex<u32>,
@@ -44,6 +67,26 @@ pub struct Rig {
     pub host: Arc<Host>,
     pub kernel: Kernel,
     pub trust: Trust,
+}
+
+/// How a rig is built.
+pub struct Options {
+    pub canonical: ikigai_trust::space::Canonical,
+    /// The published `urn:sign:verify`, not the stand-in.
+    pub real: bool,
+    /// The store enforces what `space()` says: Source needs `urn:cap:trust:read`, and Sink
+    /// `urn:cap:trust:write` or `urn:cap:trust:delete`.
+    pub enforcing: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            canonical: Arc::new(ikigai_trust::source::std_canonical),
+            real: false,
+            enforcing: false,
+        }
+    }
 }
 
 pub fn root() -> Capability {
@@ -178,39 +221,92 @@ impl ikigai_core::Endpoint for StandInVerify {
 
 impl Rig {
     pub fn new() -> Rig {
-        Rig::with_canonical(Arc::new(ikigai_trust::source::std_canonical))
+        Rig::build(Options::default())
+    }
+
+    /// A rig with the published ikigai-sign 0.7.2, and a decoy for each algorithm.
+    pub fn real() -> Rig {
+        Rig::build(Options {
+            real: true,
+            ..Options::default()
+        })
     }
 
     pub fn with_canonical(canonical: ikigai_trust::space::Canonical) -> Rig {
+        Rig::build(Options {
+            canonical,
+            ..Options::default()
+        })
+    }
+
+    pub fn build(options: Options) -> Rig {
         let host = Arc::new(Host::default());
-        *host.decoy.lock().unwrap() = pem(&key()).into_bytes();
+        {
+            let mut decoys = host.decoys.lock().unwrap();
+            for algorithm in Algorithm::ALL {
+                decoys.insert(
+                    algorithm.decoy().to_string(),
+                    TestKey::new(algorithm).public.into_bytes(),
+                );
+            }
+        }
         let log_host = host.clone();
         let config = Config {
             store: Store {
                 set: Iri::parse(SET).unwrap(),
-                decoy: Iri::parse(DECOY).unwrap(),
+                decoy: DECOY.into(),
                 statements: STATEMENTS.into(),
                 path: "/home/operator/.config/ikigai/trust-set.toml".into(),
             },
-            canonical,
+            canonical: options.canonical,
             log: Arc::new(move |line| log_host.log.lock().unwrap().push(line.to_string())),
         };
         let (space, trust) = ikigai_trust::space(config);
         let file = host.clone();
         let decoy = host.clone();
         let statements = host.clone();
+        let private = host.clone();
+        let dependent = host.clone();
+        let enforcing = options.enforcing;
         let space = space
             .bind(
                 Exact::new(SET),
-                FnEndpoint::new("set-file", move |inv| store(&file.file, inv)),
+                FnEndpoint::new("set-file", move |inv| {
+                    if enforcing {
+                        enforce(inv)?;
+                    }
+                    if inv.request.verb == Verb::Source {
+                        *file.store_reads.lock().unwrap() += 1;
+                        if let Some(text) = file.fail_reads.lock().unwrap().clone() {
+                            return Err(Error::Endpoint(text));
+                        }
+                    }
+                    if let Some(v) = inv.optional_str("if-version")? {
+                        file.if_versions.lock().unwrap().push(v.to_string());
+                    }
+                    store(&file.file, inv)
+                }),
             )
             .bind(
-                Exact::new(DECOY),
-                FnEndpoint::new("decoy-file", move |_inv| {
-                    Ok(Representation::new(
-                        ReprType::new("application/x-pem-file"),
-                        decoy.decoy.lock().unwrap().clone(),
-                    ))
+                UriTemplate::parse("urn:test:store:trust-decoy:{algorithm}").unwrap(),
+                FnEndpoint::new("decoy-file", move |inv| {
+                    let algorithm = inv.bindings.get("algorithm").unwrap_or_default();
+                    *decoy
+                        .decoy_reads
+                        .lock()
+                        .unwrap()
+                        .entry(algorithm.to_string())
+                        .or_default() += 1;
+                    decoy
+                        .decoys
+                        .lock()
+                        .unwrap()
+                        .get(algorithm)
+                        .map(|b| {
+                            Representation::new(ReprType::new("application/x-pem-file"), b.clone())
+                                .cacheable()
+                        })
+                        .ok_or(Error::NotFound("no decoy".into()))
                 }),
             )
             .bind(
@@ -230,8 +326,45 @@ impl Rig {
                     }
                 }),
             )
-            .bind(Exact::new("urn:sign:verify"), StandInVerify(host.clone()));
-        let kernel = Kernel::new(Arc::new(space)).with_grants(
+            .bind(
+                UriTemplate::parse("urn:test:private:{name}").unwrap(),
+                FnEndpoint::new("private-key", move |inv| {
+                    let name = inv.bindings.get("name").unwrap_or_default();
+                    private
+                        .private
+                        .lock()
+                        .unwrap()
+                        .get(name)
+                        .map(|b| {
+                            Representation::new(ReprType::new("application/x-pem-file"), b.clone())
+                        })
+                        .ok_or(Error::NotFound("no key".into()))
+                }),
+            )
+            .bind(
+                Exact::new(DEPENDENT),
+                FnEndpoint::new("dependent", move |_inv| {
+                    let mut n = dependent.dependent.lock().unwrap();
+                    *n += 1;
+                    Ok(
+                        Representation::new(
+                            ReprType::new("text/plain"),
+                            n.to_string().into_bytes(),
+                        )
+                        .cacheable()
+                        .depends_on(SET_THREAD),
+                    )
+                }),
+            );
+        let root_space: Arc<dyn ikigai_core::Space> = if options.real {
+            Arc::new(Fallback::new(vec![
+                Arc::new(space),
+                Arc::new(ikigai_sign::space()),
+            ]))
+        } else {
+            Arc::new(space.bind(Exact::new("urn:sign:verify"), StandInVerify(host.clone())))
+        };
+        let kernel = Kernel::new(root_space).with_grants(
             &Capability::root(),
             [("urn:iki:trust:check:", vec![CAP_READ])],
         );
@@ -240,6 +373,32 @@ impl Rig {
             kernel,
             trust,
         }
+    }
+
+    /// Sign `message` with `key` through the published `urn:sign:sign`: the signature graph.
+    pub fn sign_with(&self, key: &TestKey, message: &[u8]) -> String {
+        let name = sha256_hex(key.private.as_bytes());
+        self.host
+            .private
+            .lock()
+            .unwrap()
+            .insert(name.clone(), key.private.clone().into_bytes());
+        let request = Request::new(Verb::Source, Iri::parse("urn:sign:sign").unwrap())
+            .with_arg("in", ArgRef::Inline(message.to_vec()))
+            .with_arg(
+                "key",
+                ArgRef::Inline(format!("{PRIVATE}{name}").into_bytes()),
+            );
+        let graph = self.issue(request).expect("urn:sign:sign");
+        String::from_utf8(graph.bytes).unwrap()
+    }
+
+    /// How many times the dependent endpoint computed.
+    pub fn dependent(&self) -> u32 {
+        let answer = self
+            .issue(Request::new(Verb::Source, Iri::parse(DEPENDENT).unwrap()))
+            .unwrap();
+        String::from_utf8(answer.bytes).unwrap().parse().unwrap()
     }
 
     pub fn write_file(&self, text: &str) {
@@ -273,6 +432,22 @@ impl Rig {
 
     pub fn verifications(&self) -> u32 {
         *self.host.verifications.lock().unwrap()
+    }
+}
+
+/// What `space()`'s doc says the store needs: Source `urn:cap:trust:read`, Sink
+/// `urn:cap:trust:write` or `urn:cap:trust:delete`.
+fn enforce(inv: &Invocation<'_>) -> Result<()> {
+    let ok = match inv.request.verb {
+        Verb::Sink => inv.capability.allows(CAP_WRITE) || inv.capability.allows(CAP_DELETE),
+        _ => inv.capability.allows(CAP_READ),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Denied(
+            "the store needs the trust capabilities".into(),
+        ))
     }
 }
 
@@ -332,4 +507,110 @@ pub fn statement(kind: &str, name: &str, publisher: &str, signer: &str, digest: 
 
 pub fn script_digest() -> String {
     format!("sha256:{}", "a".repeat(64))
+}
+
+/// An algorithm ikigai-sign verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algorithm {
+    Ed25519,
+    Es256,
+    MlDsa65,
+    Hybrid,
+}
+
+impl Algorithm {
+    pub const ALL: [Algorithm; 4] = [
+        Algorithm::Ed25519,
+        Algorithm::Es256,
+        Algorithm::MlDsa65,
+        Algorithm::Hybrid,
+    ];
+
+    /// The decoy's segment.
+    pub fn decoy(self) -> &'static str {
+        match self {
+            Algorithm::Ed25519 => "ed25519",
+            Algorithm::Es256 => "es256",
+            Algorithm::MlDsa65 => "ml-dsa-65",
+            Algorithm::Hybrid => "ed25519+ml-dsa-65",
+        }
+    }
+}
+
+/// A key generated in the test: its private half as PKCS8 PEM (two blocks for the hybrid),
+/// as ikigai-sign's `urn:sign:sign` reads it, and its public half as SPKI PEM.
+#[derive(Clone)]
+pub struct TestKey {
+    pub algorithm: Algorithm,
+    pub private: String,
+    pub public: String,
+}
+
+fn random32() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).expect("randomness");
+    seed
+}
+
+fn pem_block(label: &str, der: &[u8]) -> String {
+    spki::der::pem::encode_string(label, spki::der::pem::LineEnding::LF, der).expect("PEM")
+}
+
+impl TestKey {
+    pub fn new(algorithm: Algorithm) -> TestKey {
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        match algorithm {
+            Algorithm::Ed25519 => {
+                let k = key();
+                TestKey {
+                    algorithm,
+                    private: k.to_pkcs8_pem(LineEnding::LF).unwrap().to_string(),
+                    public: pem(&k),
+                }
+            }
+            Algorithm::Es256 => {
+                use p256::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
+                let k = loop {
+                    if let Ok(k) = p256::SecretKey::from_slice(&random32()) {
+                        break k;
+                    }
+                };
+                TestKey {
+                    algorithm,
+                    private: k.to_pkcs8_pem(LineEnding::LF).unwrap().to_string(),
+                    public: k.public_key().to_public_key_pem(LineEnding::LF).unwrap(),
+                }
+            }
+            Algorithm::MlDsa65 => {
+                use ml_dsa::pkcs8::spki::EncodePublicKey as _;
+                use ml_dsa::pkcs8::EncodePrivateKey as _;
+                use ml_dsa::Keypair as _;
+                let seed: ml_dsa::Seed = random32().into();
+                let k = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+                TestKey {
+                    algorithm,
+                    private: pem_block("PRIVATE KEY", k.to_pkcs8_der().unwrap().as_bytes()),
+                    public: pem_block(
+                        "PUBLIC KEY",
+                        k.verifying_key().to_public_key_der().unwrap().as_bytes(),
+                    ),
+                }
+            }
+            Algorithm::Hybrid => {
+                let ed = TestKey::new(Algorithm::Ed25519);
+                let ml = TestKey::new(Algorithm::MlDsa65);
+                TestKey {
+                    algorithm,
+                    private: format!("{}{}", ed.private, ml.private),
+                    public: format!("{}{}", ed.public, ml.public),
+                }
+            }
+        }
+    }
+
+    pub fn id(&self) -> String {
+        ikigai_trust::id::read_public_key(&self.public)
+            .expect("a key")
+            .id
+    }
 }

@@ -58,11 +58,14 @@ pub fn parse(text: &str, side: Side) -> Result<Source, SourceError> {
             Some((repo, reference)) => (repo, Some(git_ref(reference)?)),
             None => (git, None),
         };
-        // A repository URL is compared whole, so the entry's path-end rule does not apply.
-        let mut repo = normalize_url(repo, Side::Checked)?;
+        // A repository URL is compared whole, so a query would be dropped from the comparison
+        // and `git:https://h/cgi?p=evil.git` would match `git:https://h/cgi`. Refused as
+        // written, on both sides, before the URL is normalized (which drops a query).
         if repo.contains('?') {
             return refuse("a git repository URL has no query");
         }
+        // A repository URL is compared whole, so the entry's path-end rule does not apply.
+        let mut repo = normalize_url(repo, Side::Checked)?;
         if let Some(stripped) = repo.strip_suffix(".git") {
             repo = stripped.to_string();
         }
@@ -188,15 +191,27 @@ fn normalize_url(url: &str, side: Side) -> Result<String, SourceError> {
 }
 
 /// The host in lowercase ASCII (IDNA) form, and the port unless it is 443.
+///
+/// The host goes through UTS 46 with the URL Standard's deny list, so a character that maps
+/// to one that ends a host (U+FF0F to `/`, U+FF1F to `?`, U+FF03 to `#`, U+FF1A to `:`,
+/// U+FF20 to `@`) is refused rather than turned into it. An IPv6 host is parsed as an address
+/// and written in its canonical form; only a port may follow its `]`.
 fn host_port(authority: &str) -> Result<String, SourceError> {
-    let (host, port) = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => {
-                let (host, rest) = authority.split_at(end + 1);
-                (host.to_ascii_lowercase(), rest.strip_prefix(':'))
-            }
-            None => return refuse("an IPv6 host is closed with ]"),
-        }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((address, rest)) = inner.split_once(']') else {
+            return refuse("an IPv6 host is closed with ]");
+        };
+        let port = match rest {
+            "" => None,
+            rest => match rest.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return refuse("only a port follows an IPv6 host's ]"),
+            },
+        };
+        let address: std::net::Ipv6Addr = address
+            .parse()
+            .map_err(|_| SourceError("an IPv6 host is an IPv6 address".into()))?;
+        (format!("[{address}]"), port)
     } else {
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -205,9 +220,12 @@ fn host_port(authority: &str) -> Result<String, SourceError> {
         if host.is_empty() {
             return refuse("a URL source has a host");
         }
-        let ascii = idna::domain_to_ascii(host)
+        let ascii = idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL)
             .map_err(|_| SourceError("the URL's host is not a valid domain name".into()))?;
-        (ascii, port)
+        if ascii.is_empty() {
+            return refuse("a URL source has a host");
+        }
+        (ascii.into_owned(), port)
     };
     match port {
         None => Ok(host),
@@ -259,14 +277,21 @@ fn normalize_path(path: &str, side: Side) -> Result<String, SourceError> {
             return refuse("a URL path has no .. segment");
         }
         if decoded == "." {
-            if i == last && side == Side::Checked {
+            // RFC 3986 5.2.4: a final `.` leaves the path ending with `/`.
+            if i == last {
                 out.push(String::new());
             }
             continue;
         }
         out.push(decoded);
     }
-    Ok(format!("/{}", out.join("/")))
+    let path = format!("/{}", out.join("/"));
+    // An entry that normalizes to a trailing `/` (`https://example.org/.`, `/a/.`) is refused
+    // as one written with it is.
+    if side == Side::Entry && path.ends_with('/') {
+        return refuse("a URL entry's path does not end with /");
+    }
+    Ok(path)
 }
 
 /// One path segment, percent-encoding normalized.
@@ -280,8 +305,10 @@ fn normalize_segment(segment: &str) -> Result<String, SourceError> {
             let pair = bytes
                 .get(i + 1..i + 3)
                 .ok_or_else(|| SourceError("a % in a URL is followed by two hex digits".into()))?;
+            // Two hex digits exactly: `from_str_radix` alone would read `+f` as 15.
             let value = std::str::from_utf8(pair)
                 .ok()
+                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
                 .ok_or_else(|| SourceError("a % in a URL is followed by two hex digits".into()))?;
             if value == b'/' || value == b'\\' {
@@ -359,5 +386,97 @@ mod tests {
         ] {
             assert!(url(bad, Side::Checked).is_err(), "{bad}");
         }
+    }
+
+    // Item #5317, round 2, number 1: a fullwidth character that maps to a host delimiter
+    // must not move the host boundary.
+    #[test]
+    fn a_fullwidth_delimiter_in_the_host_is_refused() {
+        let entry = parse("url:https://example.org", Side::Entry).unwrap();
+        for c in ['\u{FF0F}', '\u{FF1F}', '\u{FF03}', '\u{FF1A}', '\u{FF20}'] {
+            let url = format!("url:https://example.org{c}s.evil.example/report");
+            let parsed = parse(&url, Side::Checked);
+            assert!(parsed.is_err(), "{url:?} parsed as {parsed:?}");
+            assert!(parse(&url, Side::Entry).is_err(), "{url:?} as an entry");
+            if let Ok(checked) = parsed {
+                assert!(!matches(&entry, &checked, &|p| Some(p.to_string())));
+            }
+            let git = format!("git:https://example.org{c}s.evil.example/repo");
+            assert!(parse(&git, Side::Checked).is_err(), "{git:?}");
+            assert!(parse(&git, Side::Entry).is_err(), "{git:?} as an entry");
+        }
+        // A host that maps to nothing is no host.
+        assert!(parse("url:https://\u{00AD}/x", Side::Checked).is_err());
+    }
+
+    // Number 9 (a): a query is refused in a git repository URL, on both sides.
+    #[test]
+    fn a_git_repository_url_with_a_query_is_refused() {
+        for side in [Side::Entry, Side::Checked] {
+            assert!(parse("git:https://h.example/cgi?p=evil.git", side).is_err());
+            assert!(parse("git:https://h.example/cgi?p=evil#refs/heads/main", side).is_err());
+        }
+        let entry = parse("git:https://h.example/cgi", Side::Entry).unwrap();
+        let checked = parse("git:https://h.example/cgi.git", Side::Checked).unwrap();
+        assert!(matches(&entry, &checked, &|p| Some(p.to_string())));
+    }
+
+    // Number 9 (b): only a port follows an IPv6 host's `]`, and the address is parsed.
+    #[test]
+    fn an_ipv6_host_is_an_address_and_only_a_port_follows_it() {
+        for bad in [
+            "url:https://[::1].evil.example/x",
+            "url:https://[::1]evil/x",
+            "url:https://[::1]:/x",
+            "url:https://[not-an-address]/x",
+            "url:https://[::1/x",
+        ] {
+            assert!(parse(bad, Side::Checked).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse("url:https://[0:0::1]:8443/x", Side::Checked).unwrap(),
+            Source::Url("https://[::1]:8443/x".into())
+        );
+        assert_eq!(
+            parse("url:https://[::1]:443/x", Side::Checked).unwrap(),
+            Source::Url("https://[::1]/x".into())
+        );
+    }
+
+    // Number 9 (c): `%` is followed by two hex digits, never a sign.
+    #[test]
+    fn a_percent_is_followed_by_two_hex_digits() {
+        for bad in [
+            "url:https://h.example/a%+f",
+            "url:https://h.example/a%-1",
+            "url:https://h.example/a%f",
+        ] {
+            assert!(parse(bad, Side::Checked).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse("url:https://h.example/a%2b", Side::Checked).unwrap(),
+            Source::Url("https://h.example/a%2B".into())
+        );
+    }
+
+    // Number 9 (d): an entry that normalizes to a trailing `/` is refused.
+    #[test]
+    fn an_entry_whose_dot_segment_leaves_a_trailing_slash_is_refused() {
+        for bad in [
+            "url:https://example.org/.",
+            "url:https://example.org/a/.",
+            "url:https://example.org/a/%2e",
+        ] {
+            assert!(parse(bad, Side::Entry).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse("url:https://example.org/a/./b", Side::Entry).unwrap(),
+            Source::Url("https://example.org/a/b".into())
+        );
+        // On a check, a final `.` names the directory, as RFC 3986 says.
+        assert_eq!(
+            parse("url:https://example.org/a/.", Side::Checked).unwrap(),
+            Source::Url("https://example.org/a/".into())
+        );
     }
 }

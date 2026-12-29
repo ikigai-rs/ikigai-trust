@@ -236,3 +236,37 @@ pub fn log_broken(path: &str, why: &str) -> String {
          {why}."
     )
 }
+
+/// A change refused because the store answered an error other than `NotFound`: the file
+/// may be fine, so this is not the sentence for a file that does not parse.
+pub fn file_unreadable() -> String {
+    "The trust set file could not be read, so it cannot be changed through this name. The \
+     host's log says why."
+        .into()
+}
+
+/// A write refused because the file it would write would not be read back, such as one
+/// signer too many: never written, so the set in force is kept.
+pub fn would_not_parse(why: &str) -> String {
+    format!(
+        "This change was not written, because the trust set would then be refused whole: {}.",
+        echo(why.trim_end_matches('.'))
+    )
+}
+
+/// The log line when the store cannot be read for a change.
+pub fn log_unreadable(path: &str, why: &str) -> String {
+    format!(
+        "The trust set at {path} could not be read, so it was not changed: {}.",
+        echo(why.trim_end_matches('.'))
+    )
+}
+
+/// The log line for a `dir:` entry whose directory does not exist: it matches nothing.
+pub fn log_missing_dir(id: &str, path: &str) -> String {
+    format!(
+        "The trust set's source dir:{} for {} does not exist, so it matches nothing.",
+        echo(path),
+        echo(id)
+    )
+}

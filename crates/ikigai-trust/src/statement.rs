@@ -2,6 +2,7 @@
 //! design's "The statement" and "The exact grammar").
 
 use crate::id;
+use crate::sentence::echo;
 use crate::set::Kind;
 
 /// The most bytes a statement may be.
@@ -120,7 +121,8 @@ pub fn parse(bytes: &[u8]) -> Result<Statement, StatementError> {
                 .any(|c| c == ' ' || c == '\t' || c.is_control())
         {
             return Err(M(format!(
-                "line {n}, {field}, has an empty, overlong or spaced value"
+                "line {n}, {}, has an empty, overlong or spaced value",
+                echo(field)
             )));
         }
         fields.push((n, field, value));
@@ -132,7 +134,10 @@ pub fn parse(bytes: &[u8]) -> Result<Statement, StatementError> {
                 at += 1;
                 Ok((*n, *value))
             }
-            Some((n, field, _)) => Err(M(format!("line {n} is {field} where {want} belongs"))),
+            Some((n, field, _)) => Err(M(format!(
+                "line {n} is {} where {want} belongs",
+                echo(field)
+            ))),
             None => Err(M(format!("there is no {want} line"))),
         }
     };
@@ -212,7 +217,7 @@ pub fn parse(bytes: &[u8]) -> Result<Statement, StatementError> {
         }
     }
     if let Some((n, field, _)) = fields.get(at) {
-        return Err(M(format!("line {n}, {field}, is not a field here")));
+        return Err(M(format!("line {n}, {}, is not a field here", echo(field))));
     }
     Ok(Statement {
         kind,
@@ -224,4 +229,44 @@ pub fn parse(bytes: &[u8]) -> Result<Statement, StatementError> {
         description,
         form,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn malformed(bytes: &[u8]) -> String {
+        match parse(bytes) {
+            Err(StatementError::Malformed(what)) => what,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Item #5317, round 2, number 10: a parse error repeats at most 128 characters of the
+    // sender's line, whichever field it names.
+    #[test]
+    fn a_parse_error_repeats_a_bounded_field_name() {
+        let long = "z".repeat(7000);
+        let signer = format!("sha256-{}", "a".repeat(64));
+        let head = format!(
+            "ikigai-signed/1 script\ndigest sha256:{}\nname daily\npublisher urn:iki:publisher:name:acme\nsigner {signer}\n",
+            "b".repeat(64)
+        );
+        // A field where another belongs.
+        let where_belongs = format!("ikigai-signed/1 script\n{long} x\n");
+        // A field that is not one.
+        let not_here = format!("{head}{long} x\n");
+        // A field with a spaced value.
+        let spaced = format!("{head}{long} a\tb\n");
+        for text in [where_belongs, not_here, spaced] {
+            let what = malformed(text.as_bytes());
+            assert!(
+                what.chars().count() < 200,
+                "{} characters: {}…",
+                what.chars().count(),
+                &what[..80]
+            );
+            assert!(what.contains('…'), "{what}");
+        }
+    }
 }

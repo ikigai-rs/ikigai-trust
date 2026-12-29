@@ -198,8 +198,20 @@ fn single(der: &[u8]) -> Result<(Algorithm, Vec<u8>), KeyError> {
             .try_into()
             .map_err(|_| KeyError("an Ed25519 key is 32 bytes".into()))?;
         // The point must decode, as ikigai-sign's parse requires.
-        ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+        let point = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
             .map_err(|_| KeyError("the Ed25519 key is not a point on the curve".into()))?;
+        // One key, one id: an encoding the point does not compress back to (y written as
+        // y + p, or a sign bit on x = 0) would give the same point a second id.
+        if point.to_edwards().compress().to_bytes() != bytes {
+            return Err(KeyError(
+                "the Ed25519 key is not in its canonical encoding".into(),
+            ));
+        }
+        // A point of small order (the identity among them) verifies signatures anyone can
+        // make, so it is no one's key.
+        if point.is_weak() {
+            return Err(KeyError("the Ed25519 key is a point of small order".into()));
+        }
         Ok((Algorithm::Ed25519, bytes.to_vec()))
     } else if oid == OID_EC_PUBLIC_KEY {
         let curve = spki.algorithm.parameters_oid().map_err(|_| {
@@ -227,5 +239,78 @@ fn single(der: &[u8]) -> Result<(Algorithm, Vec<u8>), KeyError> {
         Err(KeyError(format!(
             "the key's algorithm ({oid}) is not Ed25519, ES256, ML-DSA-65 or the hybrid"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Ed25519 SPKI PEM around 32 raw bytes, built by hand so a test can write any bytes.
+    fn ed25519_pem(raw: [u8; 32]) -> String {
+        let mut der = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        der.extend_from_slice(&raw);
+        spki::der::pem::encode_string("PUBLIC KEY", spki::der::pem::LineEnding::LF, &der)
+            .expect("PEM")
+    }
+
+    /// `y` as 32 little-endian bytes, sign bit clear.
+    fn y_bytes(y: u64) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..8].copy_from_slice(&y.to_le_bytes());
+        out
+    }
+
+    /// `y + p`, p = 2^255 - 19, which fits in 255 bits for y < 19.
+    fn y_plus_p(y: u64) -> [u8; 32] {
+        let mut out = [0xffu8; 32];
+        out[31] = 0x7f;
+        // p's low byte is 0xed; y + p for small y.
+        let low = 0xedu64 + y;
+        out[0] = low as u8;
+        assert!(low < 0x100);
+        out
+    }
+
+    // Item #5317, round 2, number 14.
+    #[test]
+    fn a_small_order_ed25519_key_has_no_id() {
+        // The identity point (y = 1), the point of order 2 (y = -1) and one of order 4 (y = 0).
+        let minus_one = {
+            let mut b = [0xffu8; 32];
+            b[0] = 0xec;
+            b[31] = 0x7f;
+            b
+        };
+        for raw in [y_bytes(1), minus_one, y_bytes(0)] {
+            let pem = ed25519_pem(raw);
+            assert!(read_public_key(&pem).is_err(), "{raw:?}");
+        }
+        // The identity with the sign bit set: non-canonical and of small order.
+        let mut signed = y_bytes(1);
+        signed[31] |= 0x80;
+        assert!(read_public_key(&ed25519_pem(signed)).is_err());
+    }
+
+    #[test]
+    fn a_point_written_as_y_plus_p_has_no_second_id() {
+        let mut seen = 0;
+        for y in 2..19 {
+            let canonical = ed25519_pem(y_bytes(y));
+            let Ok(key) = read_public_key(&canonical) else {
+                continue; // not a point, or of small order
+            };
+            seen += 1;
+            let other = ed25519_pem(y_plus_p(y));
+            assert!(
+                read_public_key(&other).is_err(),
+                "y = {y} written as y + p was read, as {:?}",
+                read_public_key(&other).map(|k| k.id)
+            );
+            assert!(is_signer_id(&key.id));
+        }
+        assert!(seen > 0, "no y below 19 is a point of large order");
     }
 }

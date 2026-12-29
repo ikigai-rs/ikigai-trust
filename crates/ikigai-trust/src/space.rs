@@ -2,8 +2,8 @@
 
 use crate::id::{self, hex};
 use crate::sentence as say;
-use crate::set::{Kind, SetError, Signer, TrustSet};
-use crate::source::{self, Side};
+use crate::set::{self, Kind, SetError, Signer, TrustSet};
+use crate::source::{self, Side, Source};
 use crate::statement::{self, StatementError};
 use async_trait::async_trait;
 use ikigai_core::{
@@ -11,6 +11,7 @@ use ikigai_core::{
     Error, Exact, Invocation, Iri, ReprType, Representation, Request, Result, UriTemplate, Verb,
 };
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The golden thread of the whole set. Every answer here depends on it; a host that notices
@@ -29,6 +30,9 @@ pub const VERIFY: &str = "urn:sign:verify";
 /// The decoy template passed to `urn:sign:verify`; ikigai-sign appends the graph's
 /// algorithm.
 pub const DECOY_TEMPLATE: &str = "urn:iki:trust:decoy:algorithm:";
+/// The decoy algorithms served, one per algorithm ikigai-sign verifies (Decision 8 (c)),
+/// spelled as ikigai-sign's `decoy_iri` appends them.
+pub const DECOY_ALGORITHMS: [&str; 4] = ["ed25519", "es256", "ml-dsa-65", "ed25519+ml-dsa-65"];
 /// A signer's key, by id.
 pub const KEY_PREFIX: &str = "urn:iki:trust:key:signer:";
 /// A signer entry, by id.
@@ -59,8 +63,10 @@ pub struct Store {
     /// refuses with `Conflict` when the inline argument `if-version` is not the `sha256-`
     /// digest of the bytes it holds.
     pub set: Iri,
-    /// The decoy's public half as SPKI PEM, `<config home>/trust-decoy.pem`.
-    pub decoy: Iri,
+    /// The prefix of each decoy's name: one of [`DECOY_ALGORITHMS`] is appended, and
+    /// `Source` answers that decoy's public half as SPKI PEM (the hybrid's is its two
+    /// `PUBLIC KEY` blocks).
+    pub decoy: String,
     /// The prefix of each stored statement's name: the statement's digest is appended.
     /// `Source` and `Sink` as for `set`.
     pub statements: String,
@@ -83,6 +89,14 @@ struct State {
     config: Config,
     /// The last set that parsed, for work already loaded (Decision 16).
     last_good: Mutex<Option<TrustSet>>,
+    /// The set parsed from the file's current bytes, by its version (the digest of those
+    /// bytes): a file is parsed once per version, whichever name reads it.
+    parsed: Mutex<Option<Arc<TrustSet>>>,
+    /// Each read of the store carries a new value, so the kernel never answers it from its
+    /// cache: a recompute after a cut of [`SET_THREAD`] alone reads the file as it is now.
+    reads: AtomicU64,
+    /// How many times a file has been parsed.
+    parses: AtomicU64,
 }
 
 /// A handle on the space's state, for the host.
@@ -93,9 +107,16 @@ pub struct Trust {
 
 impl Trust {
     /// The last trust set that parsed, if one has. Work already loaded keeps it while the file
-    /// does not parse; a new check never uses it.
+    /// does not parse; a new check never uses it. A file that is missing is the empty set,
+    /// not a broken file, so after it is deleted this is the empty set.
     pub fn last_good(&self) -> Option<TrustSet> {
         self.state.last_good.lock().expect("last good").clone()
+    }
+
+    /// How many times a trust-set file has been parsed. A file is parsed once per version,
+    /// whichever name reads it, so this grows by one for each new version read.
+    pub fn parses(&self) -> u64 {
+        self.state.parses.load(Ordering::Relaxed)
     }
 }
 
@@ -110,6 +131,9 @@ pub fn space(config: Config) -> (EndpointSpace, Trust) {
     let state = Arc::new(State {
         config,
         last_good: Mutex::new(None),
+        parsed: Mutex::new(None),
+        reads: AtomicU64::new(0),
+        parses: AtomicU64::new(0),
     });
     let t = |s| UriTemplate::parse(s).expect("a constant template");
     let space = EndpointSpace::new()
@@ -144,11 +168,13 @@ pub fn space(config: Config) -> (EndpointSpace, Trust) {
 /// What reading the store found.
 enum Loaded {
     /// A file that parsed.
-    Set(TrustSet),
+    Set(Arc<TrustSet>),
     /// No file.
     Missing,
-    /// A file that cannot be read or does not parse, with the reason.
+    /// A file that does not parse, with the reason.
     Broken(String),
+    /// The store answered an error other than `NotFound`, with the reason.
+    Unreadable(String),
 }
 
 /// Issue a request to the host's store: under this binding's grant where the host gave one
@@ -168,25 +194,43 @@ impl State {
         (self.config.log)(line)
     }
 
-    /// Read the file through the store. A parse refuses it whole.
+    /// Read the file through the store. A parse refuses it whole. The file is parsed once
+    /// per version.
     async fn load(&self, inv: &Invocation<'_>) -> Loaded {
         inv.depends_on(SET_THREAD);
-        let read = Request::new(Verb::Source, self.config.store.set.clone());
+        let read_number = self.reads.fetch_add(1, Ordering::Relaxed);
+        let read = Request::new(Verb::Source, self.config.store.set.clone())
+            .with_arg("read", ArgRef::Inline(read_number.to_string().into_bytes()));
         match through(inv, read).await {
-            Ok(answer) => match TrustSet::parse(&answer.bytes) {
-                Ok(set) => {
-                    *self.last_good.lock().expect("last good") = Some(set.clone());
-                    Loaded::Set(set)
+            Ok(answer) => {
+                let version = id::sha256_name(&answer.bytes);
+                let cached = self.parsed.lock().expect("parsed").clone();
+                if let Some(set) = cached.filter(|set| set.version == version) {
+                    return Loaded::Set(set);
                 }
-                Err(e) => Loaded::Broken(e.detail),
-            },
-            Err(Error::NotFound(_)) => Loaded::Missing,
-            Err(e) => Loaded::Broken(format!("it cannot be read: {e}")),
+                self.parses.fetch_add(1, Ordering::Relaxed);
+                match TrustSet::parse(&answer.bytes) {
+                    Ok(set) => {
+                        let set = Arc::new(set);
+                        *self.parsed.lock().expect("parsed") = Some(set.clone());
+                        *self.last_good.lock().expect("last good") = Some((*set).clone());
+                        Loaded::Set(set)
+                    }
+                    Err(e) => Loaded::Broken(e.detail),
+                }
+            }
+            Err(Error::NotFound(_)) => {
+                // A missing file is the empty set (Decision 16 keeps the last good set only
+                // for a file that does not parse).
+                *self.last_good.lock().expect("last good") = Some(TrustSet::empty());
+                Loaded::Missing
+            }
+            Err(e) => Loaded::Unreadable(say::echo(&e.to_string())),
         }
     }
 
     /// The set a check uses: the file's, or none, with the reason logged.
-    async fn for_check(&self, inv: &Invocation<'_>) -> Option<TrustSet> {
+    async fn for_check(&self, inv: &Invocation<'_>) -> Option<Arc<TrustSet>> {
         match self.load(inv).await {
             Loaded::Set(set) => Some(set),
             Loaded::Missing => {
@@ -197,34 +241,91 @@ impl State {
                 self.log(&say::log_broken(&self.config.store.path, &why));
                 None
             }
+            Loaded::Unreadable(why) => {
+                self.log(&say::log_broken(
+                    &self.config.store.path,
+                    &format!("it cannot be read: {why}"),
+                ));
+                None
+            }
         }
     }
 
-    /// The set a read or a write uses, or the refusal for a file that does not parse.
-    async fn for_change(&self, inv: &Invocation<'_>) -> Result<TrustSet> {
+    /// The set a read or a write uses, or the refusal for a file that does not parse or
+    /// cannot be read.
+    async fn for_change(&self, inv: &Invocation<'_>) -> Result<Arc<TrustSet>> {
         match self.load(inv).await {
             Loaded::Set(set) => Ok(set),
-            Loaded::Missing => Ok(TrustSet::empty()),
+            Loaded::Missing => Ok(Arc::new(TrustSet::empty())),
             Loaded::Broken(why) => {
                 self.log(&say::log_broken(&self.config.store.path, &why));
                 Err(Error::Endpoint(say::file_broken()))
             }
+            Loaded::Unreadable(why) => {
+                self.log(&say::log_unreadable(&self.config.store.path, &why));
+                Err(Error::Endpoint(say::file_unreadable()))
+            }
         }
     }
 
-    /// Write the whole file through the store, under the version it was read at.
+    /// Write the whole file through the store, under the version it was read at, then cut
+    /// [`SET_THREAD`]. The rendered text is parsed first: a change the next read would refuse
+    /// whole (a signer past [`set::MAX_SIGNERS`], a file past [`set::MAX_FILE`]) is never
+    /// written.
     async fn write(&self, inv: &Invocation<'_>, set: &TrustSet, read_at: &str) -> Result<()> {
+        let text = set.render();
+        if let Err(e) = TrustSet::parse(text.as_bytes()) {
+            inv.nothing_written();
+            self.log(&format!(
+                "A change to the trust set at {} was not written, because the file would not \
+                 parse: {}",
+                self.config.store.path, e.detail
+            ));
+            return Err(invalid("entry", say::would_not_parse(&e.detail)));
+        }
         let write = Request::new(Verb::Sink, self.config.store.set.clone())
-            .with_arg("content", ArgRef::Inline(set.render().into_bytes()))
+            .with_arg("content", ArgRef::Inline(text.into_bytes()))
             .with_arg("if-version", ArgRef::Inline(read_at.as_bytes().to_vec()));
         match through(inv, write).await {
-            Ok(_) => Ok(()),
-            Err(Error::Conflict(_)) => Err(Error::Conflict(say::write_conflict())),
+            Ok(_) => {}
+            Err(Error::Conflict(_)) => return Err(Error::Conflict(say::write_conflict())),
             Err(e) => {
-                self.log(&format!("The trust set could not be written: {e}"));
-                Err(e)
+                self.log(&format!(
+                    "The trust set could not be written: {}",
+                    say::echo(&e.to_string())
+                ));
+                return Err(e);
             }
         }
+        // Every write cuts the set's thread, so work cached under it alone recomputes. Core
+        // gives an endpoint no cut of its own; a dispatched Sink cuts its target, so this
+        // asks for one on the thread's own name (see `SetView`).
+        let announce = Request::new(Verb::Sink, Iri::parse(SET_THREAD).expect("a constant"));
+        if let Err(e) = inv.issue(announce).await {
+            self.log(&format!(
+                "The trust set was written, but its thread could not be cut: {}",
+                say::echo(&e.to_string())
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether one of `entry`'s sources matches `checked`. A `dir:` entry whose directory
+    /// does not exist matches nothing, and is logged.
+    fn source_matches(&self, entry: &Signer, checked: &Source) -> bool {
+        let canonical = &*self.config.canonical;
+        for e in &entry.normalized {
+            if let (Source::Dir(path), Source::Dir(_)) = (e, checked) {
+                if canonical(path).is_none() {
+                    self.log(&say::log_missing_dir(&entry.id, path));
+                    continue;
+                }
+            }
+            if source::matches(e, checked, canonical) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Ask `urn:sign:verify`, in the mode that always completes the signature math, with the
@@ -261,18 +362,23 @@ impl State {
                     .and_then(|o| o.as_str())
                     == Some("valid");
                 if !valid {
+                    // The verdict's text holds the sender's own `sig:algorithm`, so it is
+                    // cleaned and bounded before the log reads it: one line, 128 characters.
                     let text = verdict
                         .as_ref()
                         .and_then(|v| v.get("text"))
                         .and_then(|t| t.as_str())
-                        .map(str::to_string)
+                        .map(say::echo)
                         .unwrap_or_else(|| say::echo(&String::from_utf8_lossy(&answer.bytes)));
                     self.log(&format!("urn:sign:verify did not answer valid: {text}"));
                 }
                 valid
             }
             Err(e) => {
-                self.log(&format!("urn:sign:verify refused: {e}"));
+                self.log(&format!(
+                    "urn:sign:verify refused: {}",
+                    say::echo(&e.to_string())
+                ));
                 false
             }
         }
@@ -485,7 +591,7 @@ impl Check {
         // Steps 4 and 5: one verification, real or decoy, and one sentence for every failure.
         let set = state.for_check(inv).await;
         let entry: Option<Signer> = set
-            .as_ref()
+            .as_deref()
             .and_then(|s| s.signers.get(&st.signer).cloned());
         let valid = state
             .verify(
@@ -512,12 +618,7 @@ impl Check {
         if !entry.kinds.contains(&kind) {
             return Err(denied(say::untrusted_kind(&entry.id, name)));
         }
-        let canonical = &*state.config.canonical;
-        if !entry
-            .normalized
-            .iter()
-            .any(|e| source::matches(e, &checked, canonical))
-        {
+        if !state.source_matches(&entry, &checked) {
             return Err(denied(say::untrusted_source(&entry.id, source_text, name)));
         }
         if st.publisher != entry.publisher {
@@ -550,7 +651,13 @@ impl Check {
                 return Err(invalid("form", say::form_mismatch(name)));
             }
         }
-        // Step 9: the record.
+        // Step 9: the record. The operator's capabilities are stripped from the declared
+        // ceiling, as the design strips them from every statement's.
+        let declared: Vec<&String> = st
+            .ceiling
+            .iter()
+            .filter(|scope| !set::is_operator_scope(scope))
+            .collect();
         let record = serde_json::json!({
             "kind": kind.word(),
             "name": st.name,
@@ -558,13 +665,13 @@ impl Check {
             "statement": id::sha256_name(bytes),
             "signer": entry.id,
             "publisher": entry.publisher,
-            "ceiling": st.ceiling,
+            "ceiling": declared,
             "description": description_digest,
             "form": st.form,
             "signer-ceiling": entry.ceiling,
             "replaces": entry.replaces,
         });
-        Ok(json(record))
+        Ok(json(record, &checked))
     }
 
     /// Application documents: core's signed bytes, the graph built here, one verify.
@@ -615,7 +722,7 @@ impl Check {
         // use for this graph would answer in a different time than the decoy does.
         let set = state.for_check(inv).await;
         let entry = set
-            .as_ref()
+            .as_deref()
             .and_then(|s| s.signers.get(signer))
             .filter(|e| e.kinds.contains(&kind))
             .cloned();
@@ -639,20 +746,18 @@ impl Check {
             }
             (Some(_), false) => return Err(denied(say::not_accepted(signer))),
         };
-        let canonical = &*state.config.canonical;
-        if !entry
-            .normalized
-            .iter()
-            .any(|e| source::matches(e, &checked, canonical))
-        {
+        if !state.source_matches(&entry, &checked) {
             return Err(denied(say::untrusted_source(&entry.id, source_text, name)));
         }
-        Ok(json(serde_json::json!({
-            "kind": kind.word(),
-            "name": name,
-            "signer": entry.id,
-            "publisher": entry.publisher,
-        })))
+        Ok(json(
+            serde_json::json!({
+                "kind": kind.word(),
+                "name": name,
+                "signer": entry.id,
+                "publisher": entry.publisher,
+            }),
+            &checked,
+        ))
     }
 }
 
@@ -685,10 +790,15 @@ pub fn application_graph(value: &str, signed: &[u8]) -> String {
     )
 }
 
-fn json(value: serde_json::Value) -> Representation {
-    text("application/json", value.to_string().into_bytes())
-        .cacheable()
-        .depends_on(SET_THREAD)
+/// The check's answer. It is cacheable under [`SET_THREAD`], except for a `dir:` source: the
+/// design canonicalizes a `dir:` path on each check, so a link retargeted outside the entry
+/// is seen at once, and no thread is cut when a link changes.
+fn json(value: serde_json::Value, checked: &Source) -> Representation {
+    let answer = text("application/json", value.to_string().into_bytes()).depends_on(SET_THREAD);
+    match checked {
+        Source::Dir(_) => answer,
+        _ => answer.cacheable(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -720,8 +830,23 @@ struct SetView(Arc<State>);
 impl Endpoint for SetView {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         require(inv, CAP_READ)?;
-        let set = self.0.for_change(inv).await?;
-        Ok(list(&set.version, set.signers.keys().cloned()))
+        match inv.request.verb {
+            Verb::Source => {
+                let set = self.0.for_change(inv).await?;
+                Ok(list(&set.version, set.signers.keys().cloned()))
+            }
+            // A notice that the file changed: it writes nothing here, and the kernel cuts
+            // this name's thread because a Sink was dispatched on it. A write through the
+            // names sends it; a host's watcher may send it or cut the thread itself.
+            Verb::Sink => {
+                only(inv, &[], "a notice that the trust set changed")?;
+                Ok(text("text/plain", "The trust set will be read again.\n"))
+            }
+            _ => Err(invalid(
+                "verb",
+                "The trust set is read, or told that its file changed.".into(),
+            )),
+        }
     }
     fn name(&self) -> &str {
         "signer"
@@ -730,8 +855,12 @@ impl Endpoint for SetView {
         read_description(
             "signer",
             "The trust set",
-            "The signers this host trusts: the set's version, then one signer id per line.",
+            "The signers this host trusts: the set's version, then one signer id per line. A \
+             Sink, with no argument, says the file changed: it writes nothing, and the next \
+             read reads the file again.",
         )
+        .verb(Verb::Sink)
+        .action(ActionSpec::new(Verb::Sink).requires(CAP_READ))
     }
 }
 
@@ -791,13 +920,15 @@ impl Endpoint for SignerAtom {
             }
             Verb::Sink => {
                 require(inv, CAP_WRITE)?;
+                require(inv, CAP_READ)?;
                 self.sink(inv, &id).await
             }
             Verb::Delete => {
                 require(inv, CAP_DELETE)?;
+                require(inv, CAP_READ)?;
                 only(inv, &["if-version"], "a removal")?;
                 let if_version = arg_str(inv, "if-version", MAX_SMALL)?;
-                let mut set = self.0.for_change(inv).await?;
+                let mut set = TrustSet::clone(&*self.0.for_change(inv).await?);
                 let read_at = set.version.clone();
                 if !set.signers.contains_key(&id) {
                     inv.nothing_written();
@@ -837,6 +968,7 @@ impl Endpoint for SignerAtom {
             .action(
                 ActionSpec::new(Verb::Sink)
                     .requires(CAP_WRITE)
+                    .requires(CAP_READ)
                     .input(
                         ArgSpec::new("entry")
                             .summary("the entry, as the fields of one TOML signer table"),
@@ -848,11 +980,14 @@ impl Endpoint for SignerAtom {
                     ),
             )
             .action(
-                ActionSpec::new(Verb::Delete).requires(CAP_DELETE).input(
-                    ArgSpec::new("if-version")
-                        .summary("the set's version the removal was decided from")
-                        .optional(),
-                ),
+                ActionSpec::new(Verb::Delete)
+                    .requires(CAP_DELETE)
+                    .requires(CAP_READ)
+                    .input(
+                        ArgSpec::new("if-version")
+                            .summary("the set's version the removal was decided from")
+                            .optional(),
+                    ),
             )
             .output("application/toml")
     }
@@ -875,11 +1010,13 @@ impl SignerAtom {
             inv.nothing_written();
             return Err(invalid("id", say::id_mismatch(id, &signer.id)));
         }
-        let mut set = self
-            .0
-            .for_change(inv)
-            .await
-            .inspect_err(|_| inv.nothing_written())?;
+        let mut set = TrustSet::clone(
+            &*self
+                .0
+                .for_change(inv)
+                .await
+                .inspect_err(|_| inv.nothing_written())?,
+        );
         let read_at = set.version.clone();
         if if_version.is_some_and(|v| v != read_at) {
             inv.nothing_written();
@@ -929,7 +1066,7 @@ impl Endpoint for KeyView {
     }
 }
 
-/// `urn:iki:trust:decoy:algorithm:{algorithm}`. Format 1 serves `ed25519` only.
+/// `urn:iki:trust:decoy:algorithm:{algorithm}`, one for each of [`DECOY_ALGORITHMS`].
 struct Decoy(Arc<State>);
 
 #[async_trait]
@@ -937,18 +1074,23 @@ impl Endpoint for Decoy {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         require(inv, CAP_READ)?;
         let algorithm = inv.bindings.get("algorithm").unwrap_or_default();
-        if algorithm != "ed25519" {
+        if !DECOY_ALGORITHMS.contains(&algorithm) {
             return Err(Error::NotFound(format!(
                 "This host has no decoy key for {}.",
                 say::echo(algorithm)
             )));
         }
-        let answer = through(
-            inv,
-            Request::new(Verb::Source, self.0.config.store.decoy.clone()),
-        )
-        .await?;
-        Ok(text("application/x-pem-file", answer.bytes).cacheable())
+        // The decoy stands where a signer's key would, so it is read as a key is: through the
+        // trust set, under its thread. A known id's key and an unknown id's decoy then cost the
+        // same reads on the first check after a change, and neither is left in the cache when
+        // the other is not.
+        let _ = self.0.load(inv).await;
+        let at = Iri::parse(format!("{}{algorithm}", self.0.config.store.decoy))
+            .map_err(|e| Error::Endpoint(format!("the decoy store's name is not an IRI: {e}")))?;
+        let answer = through(inv, Request::new(Verb::Source, at)).await?;
+        Ok(text("application/x-pem-file", answer.bytes)
+            .cacheable()
+            .depends_on(SET_THREAD))
     }
     fn name(&self) -> &str {
         "decoy-algorithm"
@@ -1039,6 +1181,3 @@ impl Endpoint for StatementAtom {
             .output("text/plain")
     }
 }
-
-#[allow(dead_code)]
-fn _assert_send(_: &Check) {}

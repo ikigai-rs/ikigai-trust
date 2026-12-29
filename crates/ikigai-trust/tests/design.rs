@@ -262,7 +262,9 @@ fn a_statement_for_one_kind_is_refused_as_another() {
     assert_eq!(denied(&err), say::not_accepted(&id(&k)));
 }
 
-// 4. Written for Decision 8 option (c), against the stand-in: see the PR for what is left.
+// 4. Decision 8 option (c). Against the stand-in, which counts the verifications it completes;
+// the published ikigai-sign 0.7.2 does not expose a count. `tests/round2.rs` runs the check
+// against the published crate for all four algorithms.
 #[test]
 fn an_unknown_signer_costs_the_same_verification_work_as_a_known_one() {
     let (rig, known) = acme_rig(&["script"]);
@@ -642,8 +644,16 @@ fn refusal_sentences_name_the_refused_input_and_carry_no_markdown() {
         (say::id_mismatch(&id, "sha256-e"), &id),
         (say::not_present(&id), &id),
         (say::application_key_not_ed25519(&id), &id),
+        (
+            say::would_not_parse("the file holds more than 1024 signers"),
+            "1024 signers",
+        ),
     ];
-    let unnamed = [say::write_conflict(), say::file_broken()];
+    let unnamed = [
+        say::write_conflict(),
+        say::file_broken(),
+        say::file_unreadable(),
+    ];
     for (sentence, input) in &named {
         assert!(sentence.contains(input), "{sentence}");
     }

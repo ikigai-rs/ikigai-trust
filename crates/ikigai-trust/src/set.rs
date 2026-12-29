@@ -332,13 +332,19 @@ impl Signer {
                     "a ceiling scope is a urn:cap: scope with no space",
                 );
             }
-            if OPERATOR_CAPS
-                .iter()
-                .any(|op| covers(scope, op) || covers(op, scope))
-            {
+            if scope.ends_with(':') {
                 return err(
                     "ceiling",
-                    format!("{scope} is the operator's and is never in a signer's ceiling"),
+                    format!("{scope} ends with :, which names no capability"),
+                );
+            }
+            if is_operator_scope(scope) {
+                return err(
+                    "ceiling",
+                    format!(
+                        "{scope} is or covers the operator's capability, which is never in a \
+                         signer's ceiling"
+                    ),
                 );
             }
         }
@@ -383,27 +389,28 @@ impl Signer {
     }
 }
 
-/// Whether scope `a` covers `b`: equal, or `b` under `a` at a `:` boundary.
+/// Whether scope `a` covers `b`: equal, or `b` under `a` at a `:` boundary, or `a` ends with
+/// `*` and `b` starts with what comes before it, as ikigai-script reads a `*` scope (a prefix,
+/// with no boundary: `urn:cap:trust:w*` covers `urn:cap:trust:write`).
 fn covers(a: &str, b: &str) -> bool {
+    if let Some(prefix) = a.strip_suffix('*') {
+        return b.starts_with(prefix);
+    }
     b == a || (b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b':'))
 }
 
-/// A TOML basic string.
+/// Whether `scope` is one of the operator's capabilities ([`OPERATOR_CAPS`]), is under one,
+/// or covers one, plainly or through a `*`. Such a scope is refused in a signer's ceiling and
+/// stripped from a statement's.
+pub fn is_operator_scope(scope: &str) -> bool {
+    OPERATOR_CAPS
+        .iter()
+        .any(|op| covers(scope, op) || covers(op, scope))
+}
+
+/// A TOML basic string, written by the `toml` crate.
 fn toml_string(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    toml::Value::String(s.to_string()).to_string()
 }
 
 /// A parser's message on one line, bounded, for the log.
