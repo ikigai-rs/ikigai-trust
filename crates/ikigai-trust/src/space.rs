@@ -88,7 +88,10 @@ pub struct Config {
 struct State {
     config: Config,
     /// The last set that parsed, for work already loaded (Decision 16).
-    last_good: Mutex<Option<TrustSet>>,
+    last_good: Mutex<Option<Arc<TrustSet>>>,
+    /// Why the store's last read did not give a set, when it did not: the file did not parse
+    /// or could not be read. [`State::load`] answers it when the view refuses.
+    failure: Mutex<Option<Loaded>>,
     /// The set parsed from the file's current bytes, by its version (the digest of those
     /// bytes): a file is parsed once per version, whichever name reads it.
     parsed: Mutex<Option<Arc<TrustSet>>>,
@@ -110,7 +113,12 @@ impl Trust {
     /// does not parse; a new check never uses it. A file that is missing is the empty set,
     /// not a broken file, so after it is deleted this is the empty set.
     pub fn last_good(&self) -> Option<TrustSet> {
-        self.state.last_good.lock().expect("last good").clone()
+        self.state
+            .last_good
+            .lock()
+            .expect("last good")
+            .as_deref()
+            .cloned()
     }
 
     /// How many times a trust-set file has been parsed. A file is parsed once per version,
@@ -131,6 +139,7 @@ pub fn space(config: Config) -> (EndpointSpace, Trust) {
     let state = Arc::new(State {
         config,
         last_good: Mutex::new(None),
+        failure: Mutex::new(None),
         parsed: Mutex::new(None),
         reads: AtomicU64::new(0),
         parses: AtomicU64::new(0),
@@ -166,6 +175,7 @@ pub fn space(config: Config) -> (EndpointSpace, Trust) {
 }
 
 /// What reading the store found.
+#[derive(Clone)]
 enum Loaded {
     /// A file that parsed.
     Set(Arc<TrustSet>),
@@ -194,39 +204,82 @@ impl State {
         (self.config.log)(line)
     }
 
-    /// Read the file through the store. A parse refuses it whole. The file is parsed once
-    /// per version.
+    /// The trust set. Every name but [`SetView`]'s own Source asks `urn:iki:trust:signer`
+    /// first, which the kernel caches until the set's thread or the store is cut, and takes
+    /// the parsed set when that answer's version is the one already parsed. So the store is
+    /// read once per cut, by whichever request comes first, and a known id's first check, an
+    /// unknown id's and a refused one's leave the same reads and the same cache entries
+    /// (ledger #5317, number 3). Anything else reads the store as [`State::read_store`] does.
     async fn load(&self, inv: &Invocation<'_>) -> Loaded {
+        inv.depends_on(SET_THREAD);
+        let view = Request::new(Verb::Source, Iri::parse(SET_THREAD).expect("a constant"));
+        match through(inv, view).await {
+            Ok(answer) => {
+                let version = std::str::from_utf8(&answer.bytes)
+                    .ok()
+                    .and_then(|text| text.lines().next())
+                    .and_then(|line| line.strip_prefix("version "))
+                    .map(str::to_string);
+                let cached = self.parsed.lock().expect("parsed").clone();
+                if let Some(set) = cached.filter(|set| Some(&set.version) == version.as_ref()) {
+                    *self.last_good.lock().expect("last good") = Some(set.clone());
+                    return Loaded::Set(set);
+                }
+            }
+            // The view refused because the file does not parse or cannot be read, and its own
+            // read of the store just found why: answer that, without reading the store again.
+            Err(_) => {
+                if let Some(failure) = self.failure.lock().expect("failure").clone() {
+                    return failure;
+                }
+            }
+        }
+        self.read_store(inv).await
+    }
+
+    /// Read the file from the store. A parse refuses it whole. The file is parsed once per
+    /// version. Only [`SetView`]'s Source calls this directly, and [`State::load`] when the
+    /// view's answer does not settle it.
+    async fn read_store(&self, inv: &Invocation<'_>) -> Loaded {
         inv.depends_on(SET_THREAD);
         let read_number = self.reads.fetch_add(1, Ordering::Relaxed);
         let read = Request::new(Verb::Source, self.config.store.set.clone())
             .with_arg("read", ArgRef::Inline(read_number.to_string().into_bytes()));
-        match through(inv, read).await {
+        let loaded = match through(inv, read).await {
             Ok(answer) => {
                 let version = id::sha256_name(&answer.bytes);
                 let cached = self.parsed.lock().expect("parsed").clone();
                 if let Some(set) = cached.filter(|set| set.version == version) {
-                    return Loaded::Set(set);
-                }
-                self.parses.fetch_add(1, Ordering::Relaxed);
-                match TrustSet::parse(&answer.bytes) {
-                    Ok(set) => {
-                        let set = Arc::new(set);
-                        *self.parsed.lock().expect("parsed") = Some(set.clone());
-                        *self.last_good.lock().expect("last good") = Some((*set).clone());
-                        Loaded::Set(set)
+                    // The file came back with bytes already parsed (deleted, then put back):
+                    // it is the good set again (ledger #5317, number 4).
+                    *self.last_good.lock().expect("last good") = Some(set.clone());
+                    Loaded::Set(set)
+                } else {
+                    self.parses.fetch_add(1, Ordering::Relaxed);
+                    match TrustSet::parse(&answer.bytes) {
+                        Ok(set) => {
+                            let set = Arc::new(set);
+                            *self.parsed.lock().expect("parsed") = Some(set.clone());
+                            *self.last_good.lock().expect("last good") = Some(set.clone());
+                            Loaded::Set(set)
+                        }
+                        Err(e) => Loaded::Broken(e.detail),
                     }
-                    Err(e) => Loaded::Broken(e.detail),
                 }
             }
             Err(Error::NotFound(_)) => {
                 // A missing file is the empty set (Decision 16 keeps the last good set only
                 // for a file that does not parse).
-                *self.last_good.lock().expect("last good") = Some(TrustSet::empty());
+                *self.last_good.lock().expect("last good") = Some(Arc::new(TrustSet::empty()));
                 Loaded::Missing
             }
             Err(e) => Loaded::Unreadable(say::echo(&e.to_string())),
-        }
+        };
+        *self.failure.lock().expect("failure") = match &loaded {
+            Loaded::Broken(_) | Loaded::Unreadable(_) => Some(loaded.clone()),
+            _ => None,
+        };
+        loaded
     }
 
     /// The set a check uses: the file's, or none, with the reason logged.
@@ -254,7 +307,12 @@ impl State {
     /// The set a read or a write uses, or the refusal for a file that does not parse or
     /// cannot be read.
     async fn for_change(&self, inv: &Invocation<'_>) -> Result<Arc<TrustSet>> {
-        match self.load(inv).await {
+        self.change_set(self.load(inv).await)
+    }
+
+    /// What [`State::for_change`] answers for what was loaded.
+    fn change_set(&self, loaded: Loaded) -> Result<Arc<TrustSet>> {
+        match loaded {
             Loaded::Set(set) => Ok(set),
             Loaded::Missing => Ok(Arc::new(TrustSet::empty())),
             Loaded::Broken(why) => {
@@ -832,7 +890,8 @@ impl Endpoint for SetView {
         require(inv, CAP_READ)?;
         match inv.request.verb {
             Verb::Source => {
-                let set = self.0.for_change(inv).await?;
+                // The only name that reads the store directly; every other asks this one.
+                let set = self.0.change_set(self.0.read_store(inv).await)?;
                 Ok(list(&set.version, set.signers.keys().cloned()))
             }
             // A notice that the file changed: it writes nothing here, and the kernel cuts

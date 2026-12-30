@@ -56,6 +56,10 @@ pub struct Host {
     pub fail_reads: Mutex<Option<String>>,
     /// Each `if-version` the store's Sink was given.
     pub if_versions: Mutex<Vec<String>>,
+    /// When set, the stand-in `urn:sign:verify` answers this error instead of a verdict.
+    pub verify_error: Mutex<Option<Error>>,
+    /// When set, the stand-in `urn:sign:verify` answers these bytes as its verdict.
+    pub verify_body: Mutex<Option<Vec<u8>>>,
     /// How many times each decoy was read from the store.
     pub decoy_reads: Mutex<BTreeMap<String, u32>>,
     pub log: Mutex<Vec<String>>,
@@ -165,6 +169,9 @@ impl ikigai_core::Endpoint for StandInVerify {
             })
             .collect();
         host.verifies.lock().unwrap().push(Seen { args });
+        if let Some(e) = host.verify_error.lock().unwrap().clone() {
+            return Err(e);
+        }
         let message = arg(inv, "in").ok_or(Error::MissingArgument("in".into()))?;
         let graph = String::from_utf8(arg(inv, "sig").unwrap_or_default())
             .map_err(|_| Error::Endpoint("not text".into()))?;
@@ -209,10 +216,13 @@ impl ikigai_core::Endpoint for StandInVerify {
         } else {
             r#"{"outcome":"invalid","text":"invalid: does not verify"}"#
         };
-        Ok(
-            Representation::new(ReprType::new("application/json"), body.as_bytes().to_vec())
-                .cacheable(),
-        )
+        let body = host
+            .verify_body
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| body.as_bytes().to_vec());
+        Ok(Representation::new(ReprType::new("application/json"), body).cacheable())
     }
     fn name(&self) -> &str {
         "verify"
