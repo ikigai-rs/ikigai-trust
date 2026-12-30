@@ -745,12 +745,13 @@ fn the_algorithm_is_in_the_id() {
 }
 
 /// Number 3, timed: the first check after a change, a known id against an unknown one, with
-/// the published ikigai-sign. Ignored: time is not asserted. Run with
+/// the published ikigai-sign. After each change one other unknown id is checked first, so
+/// the decoy every unknown id shares is warm, as it is on a live host. Run with
 /// `cargo test --release --test round2 -- --ignored --nocapture time_first_check`.
 #[test]
-#[ignore]
+#[ignore = "a measurement, not an assertion: run it by hand in release mode"]
 fn time_first_check_after_a_change() {
-    for signers in [50, 200] {
+    for signers in [200, 1000] {
         let rig = Rig::real();
         let keys: Vec<TestKey> = (0..signers)
             .map(|_| TestKey::new(Algorithm::Ed25519))
@@ -764,6 +765,9 @@ fn time_first_check_after_a_change() {
         let known_sig = rig.sign_with(&keys[signers / 2], known_st.as_bytes());
         let unknown_st = script_statement(&stranger.id());
         let unknown_sig = rig.sign_with(&stranger, unknown_st.as_bytes());
+        let warmer = TestKey::new(Algorithm::Ed25519);
+        let warm_st = script_statement(&warmer.id());
+        let warm_sig = rig.sign_with(&warmer, warm_st.as_bytes());
         let mut known = Vec::new();
         let mut unknown = Vec::new();
         for n in 0..201 {
@@ -773,6 +777,7 @@ fn time_first_check_after_a_change() {
             ] {
                 // A new version for every check, so neither finds the file parsed.
                 rig.write_file(&format!("# {n} {which}\n{}", file(&entries)));
+                let _ = check_script(&rig, &warm_st, &warm_sig, FETCHED);
                 let start = std::time::Instant::now();
                 let _ = check_script(&rig, st, sig, FETCHED);
                 times.push(start.elapsed().as_micros());
