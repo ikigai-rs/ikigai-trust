@@ -9,7 +9,41 @@ repository.workspace = true
 readme = "../../README.md"
 keywords = ["ikigai", "roc", "signing", "trust"]
 categories = ["wasm"]
-# A scaffold: nothing is published until the names are built and tested.
+# Not published until the maintainers decide: see the README's status.
 publish = false
 
+# ikigai-core is the only ikigai crate this depends on: signatures are verified by asking
+# `urn:sign:verify` through the kernel, so ikigai-sign is not linked (it is a test dependency
+# only). The digest and key formats are vetted crates' (sha2, spki, ed25519-dalek, p256), and
+# so is IDNA (idna). The source rules in `src/source.rs` are written here: the design's
+# "Source matching" is its own normalization (refusals of `..`, `%2F`, `%5C`, `//` and a
+# trailing `/` that no URL crate applies, and a comparison at a segment boundary), so it is
+# not a URL parser's; it uses idna for the host and std's `Ipv6Addr` for an IPv6 address.
 [dependencies]
+ikigai-core = "0.5.19"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The file's format.
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+# The signer id's digest, the set's version and the statement digest.
+sha2 = { version = "0.10", default-features = false }
+# Reading a public key: SPKI DER inside PEM, the Ed25519 point and the P-256 point.
+spki = { version = "0.7", features = ["pem", "alloc"] }
+ed25519-dalek = { version = "2", default-features = false }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+# A URL source's host in its ASCII form.
+idna = "1"
+
+[dev-dependencies]
+futures = "0.3"
+base64 = "0.22"
+getrandom = "0.2"
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+spki = { version = "0.7", features = ["pem", "alloc"] }
+# The published verifier, so the check is tested against the real `urn:sign:verify` for all
+# four algorithms. A test dependency only: the crate itself never links it.
+ikigai-sign = "0.7.2"
+# Generating an ML-DSA-65 key in a test, as ikigai-sign reads it.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
