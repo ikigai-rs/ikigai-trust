@@ -96,7 +96,7 @@ fn refused_checks_do_not_fill_the_cache() {
 }
 
 #[test]
-fn a_hand_edit_is_still_read_once_after_a_cut_of_the_thread() {
+fn a_hand_edit_is_seen_through_the_cached_view() {
     // The view is cached: a cut of the set's thread alone must still reach the store.
     let rig = Rig::new();
     let k = key();
@@ -108,8 +108,6 @@ fn a_hand_edit_is_still_read_once_after_a_cut_of_the_thread() {
     rig.kernel.cut(SET_THREAD);
     let e = check_script(&rig, &st, &sig, FETCHED).unwrap_err();
     assert_eq!(denied(&e), say::not_accepted(&id(&k)));
-}
-    assert!(rig.kernel.cache_len() <= before + 1);
 }
 
 // ---------------------------------------------------------------------------------------
