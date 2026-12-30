@@ -280,7 +280,11 @@ fn an_application_value_must_be_the_base64_of_64_bytes() {
         good[..84].to_string().into_bytes(),
         b64.encode([7u8; 63]).into_bytes(),
         b64.encode([7u8; 65]).into_bytes(),
-        good.replace('+', "-").replace('/', "_").into_bytes(),
+        // The URL-safe alphabet, on bytes whose text always holds its two own characters: a
+        // random signature may hold neither `+` nor `/`, and would then stay valid.
+        base64::engine::general_purpose::URL_SAFE
+            .encode([0xfbu8; 64])
+            .into_bytes(),
         format!("{}\" .\n<x> <y> \"z", &good[..80]).into_bytes(),
         format!(" {}", &good[1..]).into_bytes(),
         last_bits,

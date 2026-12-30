@@ -38,8 +38,10 @@ what has not been tested.
 Everything below is in `crates/ikigai-trust/src/sentence.rs` unless named otherwise, and is
 pinned by the tests in `crates/ikigai-trust/tests/design.rs`.
 
-- **The refusal sentences**, one per condition in the design's refusal table, plus four this
-  crate adds: a key that is not Ed25519 for an application entry; a change refused because the
+- **The refusal sentences**, one per condition in the design's refusal table, the one for an
+  application's signature value that is not the base64 text of 64 bytes included
+  (`value_not_ed25519`, test `an_application_value_must_be_the_base64_of_64_bytes` in
+  `tests/round3.rs`), plus three this crate adds: a change refused because the
   file does not parse; a change refused because the file could not be read
   (`file_unreadable`, test `a_store_error_is_not_called_a_parse_error` in `tests/round2.rs`);
   and a change not written because the file would then be refused whole (`would_not_parse`,

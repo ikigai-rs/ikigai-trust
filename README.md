@@ -44,12 +44,15 @@ Status: built, not published. The crate serves every name below. The check asks
 
 Every answer depends on the golden thread `urn:iki:trust:signer`, and on the store's own name.
 Every write through the names cuts both: the store's when the kernel dispatches the store's
-Sink, and `urn:iki:trust:signer` because the write then sends a Sink to that name. A host that
-watches the file for hand edits cuts `urn:iki:trust:signer` (or sends it a Sink); that is
-enough even when the store's answers are cacheable, because each read of the store carries a
-new `read` argument, so the kernel never answers it from its cache. The file is parsed once
-per version (its digest), whichever name reads it. The decoys hang from the same thread as the
-keys, so after a change a known id's key and an unknown id's decoy are both read afresh.
+Sink, and `urn:iki:trust:signer` because the write then sends a Sink to that name.
+
+**A host must watch the file.** An edit made by hand is not seen until something cuts
+`urn:iki:trust:signer` (or sends it a Sink), so a signer removed by hand stays accepted until
+then. That one cut is enough even when the store's answers are cacheable, because each read of
+the store carries a new `read` argument, so the kernel never answers it from its cache. A file
+that loads is read from the store once per cut, through `urn:iki:trust:signer`, and parsed once
+per version (its digest). The decoys hang from the same thread as the keys, so after a change a
+known id's key and an unknown id's decoy are both read afresh.
 
 ## The file
 
