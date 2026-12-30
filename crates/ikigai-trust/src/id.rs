@@ -274,7 +274,7 @@ mod tests {
         out
     }
 
-    // Item #5317, round 2, number 14.
+    // ledger #5317, round 2, number 14.
     #[test]
     fn a_small_order_ed25519_key_has_no_id() {
         // The identity point (y = 1), the point of order 2 (y = -1) and one of order 4 (y = 0).

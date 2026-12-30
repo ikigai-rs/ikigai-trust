@@ -1,4 +1,4 @@
-//! Ledger #5317, third round: one test, or more, for each numbered finding. Each names its
+//! ledger #5317, third round: one test, or more, for each numbered finding. Each names its
 //! number. The PR says which fail on a524a1a, the head the round reviewed, and, for the two
 //! rules of number 3 that the code already kept, which change to the code makes them fail.
 
@@ -303,4 +303,87 @@ fn an_application_value_must_be_the_base64_of_64_bytes() {
         assert_eq!(store_reads(&rig), reads, "the trust set is not read");
         assert_eq!(rig.verifies().len(), verifies, "nothing is verified");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Number 5: small ones.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_dot_git_segment_is_not_the_repository() {
+    use ikigai_trust::source::{self, Side};
+    let entry = source::parse("git:https://h.example/a", Side::Entry).unwrap();
+    let canonical = |p: &str| Some(p.to_string());
+    for (checked, expected) in [
+        ("git:https://h.example/a.git", true),
+        ("git:https://h.example/a", true),
+        ("git:https://h.example/a/.git", false),
+    ] {
+        let matched = source::parse(checked, Side::Checked)
+            .map(|c| source::matches(&entry, &c, &canonical))
+            .unwrap_or(false);
+        assert_eq!(matched, expected, "{checked}");
+    }
+}
+
+#[test]
+fn a_scope_ending_in_a_colon_is_stripped_from_the_record() {
+    let rig = Rig::new();
+    let k = key();
+    rig.write_file(&file(&[entry(&pem(&k), "acme", &["script"], &[SRC])]));
+    let st = script_statement(&id(&k)) + "ceiling urn:cap:a:\nceiling urn:cap:b\n";
+    let sig = sign(&k, st.as_bytes());
+    let record = match check_script(&rig, &st, &sig, FETCHED) {
+        Ok(record) => record,
+        // A statement grammar that refuses such a line is as good: it never reaches a record.
+        Err(Error::InvalidArgument { name, .. }) if name == "statement" => return,
+        Err(e) => panic!("{e:?}"),
+    };
+    let ceiling = record["ceiling"].to_string();
+    assert!(!ceiling.contains("urn:cap:a:"), "{ceiling}");
+}
+
+#[test]
+fn a_stated_id_is_cleaned_before_it_is_logged() {
+    let rig = Rig::new();
+    let k = key();
+    let text = file(&[entry(&pem(&k), "acme", &["script"], &[SRC])]).replace(
+        "[[signer]]\n",
+        "[[signer]]\nid = \"sha256-x\\nforged line\"\n",
+    );
+    rig.write_file(&text);
+    let st = script_statement(&id(&k));
+    let sig = sign(&k, st.as_bytes());
+    let _ = check_script(&rig, &st, &sig, FETCHED).unwrap_err();
+    assert!(
+        rig.log().iter().any(|l| l.contains("does not match")),
+        "{:?}",
+        rig.log()
+    );
+    for line in rig.log() {
+        assert!(!line.contains('\n'), "{line:?}");
+    }
+}
+
+#[test]
+fn a_signer_is_written_from_content() {
+    let rig = Rig::new();
+    let k = key();
+    let text = entry(&pem(&k), "acme", &["script"], &[SRC]).replace("[[signer]]\n", "");
+    let at = Iri::parse(format!("urn:iki:trust:signer:id:{}", id(&k))).unwrap();
+    rig.issue(Request::new(Verb::Sink, at.clone()).with_arg(
+        "content",
+        ikigai_core::ArgRef::Inline(text.clone().into_bytes()),
+    ))
+    .expect("content");
+    let e = rig
+        .issue(
+            Request::new(Verb::Sink, at)
+                .with_arg("entry", ikigai_core::ArgRef::Inline(text.into_bytes())),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::InvalidArgument { ref name, .. } if name == "entry"),
+        "{e:?}"
+    );
 }

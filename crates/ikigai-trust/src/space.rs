@@ -339,7 +339,7 @@ impl State {
                  parse: {}",
                 self.config.store.path, e.detail
             ));
-            return Err(invalid("entry", say::would_not_parse(&e.detail)));
+            return Err(invalid("content", say::would_not_parse(&e.detail)));
         }
         let write = Request::new(Verb::Sink, self.config.store.set.clone())
             .with_arg("content", ArgRef::Inline(text.into_bytes()))
@@ -714,7 +714,7 @@ impl Check {
         let declared: Vec<&String> = st
             .ceiling
             .iter()
-            .filter(|scope| !set::is_operator_scope(scope))
+            .filter(|scope| !set::is_operator_scope(scope) && !scope.ends_with(':'))
             .collect();
         let record = serde_json::json!({
             "kind": kind.word(),
@@ -1047,7 +1047,7 @@ impl Endpoint for SignerAtom {
                     .requires(CAP_WRITE)
                     .requires(CAP_READ)
                     .input(
-                        ArgSpec::new("entry")
+                        ArgSpec::new("content")
                             .summary("the entry, as the fields of one TOML signer table"),
                     )
                     .input(
@@ -1072,9 +1072,9 @@ impl Endpoint for SignerAtom {
 
 impl SignerAtom {
     async fn sink(&self, inv: &Invocation<'_>, id: &str) -> Result<Representation> {
-        only(inv, &["entry", "if-version"], "a signer write")?;
-        let entry_text = arg_str(inv, "entry", MAX_ENTRY)?
-            .ok_or_else(|| Error::MissingArgument("entry".into()))?;
+        only(inv, &["content", "if-version"], "a signer write")?;
+        let entry_text = arg_str(inv, "content", MAX_ENTRY)?
+            .ok_or_else(|| Error::MissingArgument("content".into()))?;
         let if_version = arg_str(inv, "if-version", MAX_SMALL)?;
         let signer = Signer::parse_entry(entry_text).map_err(|e: SetError| {
             inv.nothing_written();

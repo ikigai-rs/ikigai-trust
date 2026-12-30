@@ -163,7 +163,7 @@ fn signer(id: &str) -> Result<Iri, String> {
 
 async fn write(kernel: &Kernel, cap: &Capability, id: &str, entry: &str) -> Result<(), String> {
     let request = Request::new(Verb::Sink, signer(id)?)
-        .with_arg("entry", ArgRef::Inline(entry.as_bytes().to_vec()));
+        .with_arg("content", ArgRef::Inline(entry.as_bytes().to_vec()));
     issue(kernel, cap, request).await.map(|_| ())
 }
 

@@ -66,7 +66,9 @@ pub fn parse(text: &str, side: Side) -> Result<Source, SourceError> {
         }
         // A repository URL is compared whole, so the entry's path-end rule does not apply.
         let mut repo = normalize_url(repo, Side::Checked)?;
-        if let Some(stripped) = repo.strip_suffix(".git") {
+        // `.git` is removed only from a last segment that holds more than it, so
+        // `https://h/a/.git` stays as it is and never matches the entry `https://h/a`.
+        if let Some(stripped) = repo.strip_suffix(".git").filter(|s| !s.ends_with('/')) {
             repo = stripped.to_string();
         }
         if let Some(stripped) = repo.strip_suffix('/') {
@@ -388,7 +390,7 @@ mod tests {
         }
     }
 
-    // Item #5317, round 2, number 1: a fullwidth character that maps to a host delimiter
+    // ledger #5317, round 2, number 1: a fullwidth character that maps to a host delimiter
     // must not move the host boundary.
     #[test]
     fn a_fullwidth_delimiter_in_the_host_is_refused() {

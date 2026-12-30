@@ -242,7 +242,7 @@ mod tests {
         }
     }
 
-    // Item #5317, round 2, number 10: a parse error repeats at most 128 characters of the
+    // ledger #5317, round 2, number 10: a parse error repeats at most 128 characters of the
     // sender's line, whichever field it names.
     #[test]
     fn a_parse_error_repeats_a_bounded_field_name() {

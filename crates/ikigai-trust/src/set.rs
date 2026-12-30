@@ -238,7 +238,7 @@ impl Signer {
     /// Read one entry from the body of a Sink: the fields of one `[[signer]]` table.
     pub(crate) fn parse_entry(text: &str) -> Result<Signer, SetError> {
         let raw: RawSigner = toml::from_str(text).map_err(|e| SetError {
-            field: "entry",
+            field: "content",
             detail: format!("the entry is not valid: {}", one_line(&e.to_string())),
             sentence: None,
         })?;
@@ -256,7 +256,8 @@ impl Signer {
                 return Err(SetError {
                     field: "id",
                     detail: format!(
-                        "the id {stated} does not match its key, whose id is {}",
+                        "the id {} does not match its key, whose id is {}",
+                        crate::sentence::echo(stated),
                         key.id
                     ),
                     sentence: Some(crate::sentence::id_mismatch(stated, &key.id)),

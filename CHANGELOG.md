@@ -26,3 +26,5 @@ carries it.
 
 - The repository: a workspace with one empty crate, CI, the agent rules and the accessibility
   statement. No name under `urn:iki:trust:` is served yet.
+
+- Third round (ledger #5317): the store is read once per cut through `urn:iki:trust:signer`; publishers are `urn:iki:principal:name:`; an application `value` must be the padded base64 of 64 bytes; the signer Sink takes `content`.

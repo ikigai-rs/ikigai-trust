@@ -201,7 +201,7 @@ fn an_unreadable_trust_set_is_no_trust_set() {
                 Verb::Sink,
                 Iri::parse(format!("urn:iki:trust:signer:id:{}", id(&other))).unwrap(),
             )
-            .with_arg("entry", ArgRef::Inline(entry_text.into_bytes())),
+            .with_arg("content", ArgRef::Inline(entry_text.into_bytes())),
         )
         .unwrap_err();
     assert_eq!(err, Error::Endpoint(say::file_broken()));
@@ -546,7 +546,7 @@ fn a_concurrent_trust_set_write_is_conflict() {
                 Verb::Sink,
                 Iri::parse(format!("urn:iki:trust:signer:id:{}", id(k))).unwrap(),
             )
-            .with_arg("entry", ArgRef::Inline(text.into_bytes()))
+            .with_arg("content", ArgRef::Inline(text.into_bytes()))
             .with_arg("if-version", ArgRef::Inline(version.clone().into_bytes())),
         )
     };
@@ -800,7 +800,7 @@ fn an_application_entry_with_a_key_that_is_not_ed25519_is_refused_at_load_and_on
                 Verb::Sink,
                 Iri::parse(format!("urn:iki:trust:signer:id:{es_id}")).unwrap(),
             )
-            .with_arg("entry", ArgRef::Inline(text.into_bytes())),
+            .with_arg("content", ArgRef::Inline(text.into_bytes())),
         )
         .unwrap_err();
     assert_eq!(

@@ -1,4 +1,4 @@
-//! Item #5317, second round: one test, or more, for each numbered finding. Each names its
+//! ledger #5317, second round: one test, or more, for each numbered finding. Each names its
 //! number. Every one of these fails on 678d574, the head the round reviewed (the PR says how
 //! that was run, and which needed an API this round adds).
 
@@ -158,10 +158,16 @@ fn a_fullwidth_slash_does_not_reach_another_host() {
         &pem(&k),
         "acme",
         &["script"],
-        &["url:https://example.org", "git:https://example.org"],
+        &[
+            "url:https://example.org/scripts",
+            "git:https://example.org/acme",
+        ],
     )]));
     let st = script_statement(&id(&k));
     let sig = sign(&k, st.as_bytes());
+    // The file loads: both entries are accepted, so the refusals below are the source's own.
+    check_script(&rig, &st, &sig, "url:https://example.org/scripts/report").expect("url");
+    check_script(&rig, &st, &sig, "git:https://example.org/acme").expect("git");
     for c in ['\u{FF0F}', '\u{FF1F}', '\u{FF03}', '\u{FF1A}', '\u{FF20}'] {
         for source in [
             format!("url:https://example.org{c}s.evil.example/report"),
@@ -420,7 +426,7 @@ fn each_action_works_under_exactly_what_it_declares() {
     ] {
         let mut request = Request::new(verb, signer_iri(&id(&k)));
         if verb == Verb::Sink {
-            request = request.with_arg("entry", ArgRef::Inline(b"x".to_vec()));
+            request = request.with_arg("content", ArgRef::Inline(b"x".to_vec()));
         }
         let e = block_on(rig.kernel.issue(request, &cap)).unwrap_err();
         assert!(matches!(e, Error::Denied(_)), "{verb:?}: {e:?}");
