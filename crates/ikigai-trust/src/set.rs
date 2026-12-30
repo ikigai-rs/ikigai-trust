@@ -13,7 +13,7 @@ pub const MAX_SIGNERS: usize = 1024;
 /// The most sources, or ceiling scopes, one entry may hold.
 pub const MAX_LIST: usize = 64;
 /// The prefix of every publisher IRI.
-pub const PUBLISHER_PREFIX: &str = "urn:iki:publisher:name:";
+pub const PUBLISHER_PREFIX: &str = "urn:iki:principal:name:";
 /// The operator's capabilities, never in a signer's ceiling.
 pub const OPERATOR_CAPS: [&str; 3] = [
     "urn:cap:trust:write",
@@ -268,7 +268,7 @@ impl Signer {
             _ => {
                 return err(
                     "publisher",
-                    "a publisher is urn:iki:publisher:name: and a name of lowercase letters, \
+                    "a publisher is urn:iki:principal:name: and a name of lowercase letters, \
                      digits, - and _",
                 )
             }
@@ -299,7 +299,10 @@ impl Signer {
                     key.id,
                     key.algorithm.sign_name()
                 ),
-                sentence: Some(crate::sentence::application_key_not_ed25519(&key.id)),
+                sentence: Some(crate::sentence::application_key_not_ed25519(
+                    &key.id,
+                    key.algorithm.sign_name(),
+                )),
             });
         }
         if raw.sources.len() > MAX_LIST || raw.ceiling.len() > MAX_LIST {

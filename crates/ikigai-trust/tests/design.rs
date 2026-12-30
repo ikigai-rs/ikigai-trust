@@ -130,7 +130,7 @@ fn every_kind_accepts_a_trusted_package() {
         let record = check_args(&rig, kind, &package_args(kind, &k)).expect(kind);
         assert_eq!(record["kind"], kind);
         assert_eq!(record["signer"], id(&k));
-        assert_eq!(record["publisher"], "urn:iki:publisher:name:acme");
+        assert_eq!(record["publisher"], "urn:iki:principal:name:acme");
     }
     let record = check_args(&rig, "application", &application_args(&k, &id(&k), "notes")).unwrap();
     assert_eq!(record["name"], "notes");
@@ -192,7 +192,7 @@ fn an_unreadable_trust_set_is_no_trust_set() {
     // And a change through the names never writes over the broken file.
     let other = key();
     let entry_text = format!(
-        "publisher = \"urn:iki:publisher:name:acme\"\nkinds = [\"script\"]\nkey = {:?}\n",
+        "publisher = \"urn:iki:principal:name:acme\"\nkinds = [\"script\"]\nkey = {:?}\n",
         pem(&other)
     );
     let err = rig
@@ -469,7 +469,7 @@ fn a_package_signed_for_one_name_is_refused_under_another() {
 fn new_entry(k: &ed25519_dalek::SigningKey) -> command::Entry {
     command::Entry {
         key: pem(k),
-        publisher: "urn:iki:publisher:name:acme".into(),
+        publisher: "urn:iki:principal:name:acme".into(),
         kinds: vec![Kind::Script],
         sources: vec![SRC.into()],
         ceiling: vec![],
@@ -486,7 +486,7 @@ fn rotation_accepts_both_keys_until_the_old_is_removed() {
     assert_eq!(
         added,
         format!(
-            "Added {}, which speaks for urn:iki:publisher:name:acme.\n",
+            "Added {}, which speaks for urn:iki:principal:name:acme.\n",
             id(&old)
         )
     );
@@ -502,7 +502,7 @@ fn rotation_accepts_both_keys_until_the_old_is_removed() {
     let listed = block_on(command::list(&rig.kernel, &root())).unwrap();
     assert_eq!(listed.lines().count(), 2);
     assert!(listed.contains(&format!(
-        "{}, speaks for urn:iki:publisher:name:acme, trusted for script, replacing {}",
+        "{}, speaks for urn:iki:principal:name:acme, trusted for script, replacing {}",
         id(&new),
         id(&old)
     )));
@@ -538,7 +538,7 @@ fn a_concurrent_trust_set_write_is_conflict() {
     .to_string();
     let sink = |k: &ed25519_dalek::SigningKey| {
         let text = format!(
-            "publisher = \"urn:iki:publisher:name:acme\"\nkinds = [\"script\"]\nkey = {:?}\n",
+            "publisher = \"urn:iki:principal:name:acme\"\nkinds = [\"script\"]\nkey = {:?}\n",
             pem(k)
         );
         rig.issue(
@@ -643,7 +643,8 @@ fn refusal_sentences_name_the_refused_input_and_carry_no_markdown() {
         (say::already_present(&id), &id),
         (say::id_mismatch(&id, "sha256-e"), &id),
         (say::not_present(&id), &id),
-        (say::application_key_not_ed25519(&id), &id),
+        (say::application_key_not_ed25519(&id, "ES256"), &id),
+        (say::value_not_ed25519(n), n),
         (
             say::would_not_parse("the file holds more than 1024 signers"),
             "1024 signers",
@@ -791,7 +792,7 @@ fn an_application_entry_with_a_key_that_is_not_ed25519_is_refused_at_load_and_on
     ikigai_trust::TrustSet::parse(file(&[entry(&es, "acme", &["script"], &[SRC])]).as_bytes())
         .expect("fine for a script");
     let text = format!(
-        "publisher = \"urn:iki:publisher:name:acme\"\nkinds = [\"application\"]\nkey = {es:?}\n"
+        "publisher = \"urn:iki:principal:name:acme\"\nkinds = [\"application\"]\nkey = {es:?}\n"
     );
     let err = rig
         .issue(
@@ -804,7 +805,10 @@ fn an_application_entry_with_a_key_that_is_not_ed25519_is_refused_at_load_and_on
         .unwrap_err();
     assert_eq!(
         invalid_on(&err),
-        ("key".into(), say::application_key_not_ed25519(&es_id))
+        (
+            "key".into(),
+            say::application_key_not_ed25519(&es_id, "ES256")
+        )
     );
     assert!(rig.host.file.lock().unwrap().is_none(), "nothing written");
 }

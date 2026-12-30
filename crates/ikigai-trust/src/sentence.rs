@@ -198,10 +198,21 @@ pub fn not_present(id: &str) -> String {
 
 /// Settles review finding 2: a Sink that adds or changes an entry trusted for application
 /// documents with a key that is not Ed25519, the entry a file is refused whole for.
-pub fn application_key_not_ed25519(id: &str) -> String {
+pub fn application_key_not_ed25519(id: &str, algorithm: &str) -> String {
     format!(
-        "{} has a key that is not Ed25519, so it cannot be trusted for application documents.",
-        echo(id)
+        "{} cannot be trusted for application documents, which are signed only with Ed25519, \
+         and its key is {}.",
+        echo(id),
+        echo(algorithm)
+    )
+}
+
+/// An application check whose `value` is not the padded standard base64 of 64 bytes.
+pub fn value_not_ed25519(name: &str) -> String {
+    format!(
+        "The signature value for {} is not the base64 text of an Ed25519 signature, so it \
+         cannot be checked.",
+        echo(name)
     )
 }
 

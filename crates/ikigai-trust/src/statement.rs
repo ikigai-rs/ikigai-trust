@@ -249,7 +249,7 @@ mod tests {
         let long = "z".repeat(7000);
         let signer = format!("sha256-{}", "a".repeat(64));
         let head = format!(
-            "ikigai-signed/1 script\ndigest sha256:{}\nname daily\npublisher urn:iki:publisher:name:acme\nsigner {signer}\n",
+            "ikigai-signed/1 script\ndigest sha256:{}\nname daily\npublisher urn:iki:principal:name:acme\nsigner {signer}\n",
             "b".repeat(64)
         );
         // A field where another belongs.

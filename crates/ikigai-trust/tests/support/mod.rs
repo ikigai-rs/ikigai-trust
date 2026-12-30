@@ -492,7 +492,7 @@ pub fn entry(key: &str, publisher: &str, kinds: &[&str], sources: &[&str]) -> St
             .join(", ")
     };
     format!(
-        "[[signer]]\npublisher = \"urn:iki:publisher:name:{publisher}\"\nkinds = [{}]\nsources = [{}]\nceiling = []\nkey = \"\"\"\n{key}\"\"\"\n",
+        "[[signer]]\npublisher = \"urn:iki:principal:name:{publisher}\"\nkinds = [{}]\nsources = [{}]\nceiling = []\nkey = \"\"\"\n{key}\"\"\"\n",
         list(kinds),
         list(sources)
     )
@@ -505,7 +505,7 @@ pub fn file(entries: &[String]) -> String {
 /// A statement for `kind`.
 pub fn statement(kind: &str, name: &str, publisher: &str, signer: &str, digest: &str) -> String {
     let mut s = format!(
-        "ikigai-signed/1 {kind}\ndigest {digest}\nname {name}\npublisher urn:iki:publisher:name:{publisher}\nsigner {signer}\n"
+        "ikigai-signed/1 {kind}\ndigest {digest}\nname {name}\npublisher urn:iki:principal:name:{publisher}\nsigner {signer}\n"
     );
     match kind {
         "bundle" => s.push_str(&format!("description blake3:{}\n", "1".repeat(64))),

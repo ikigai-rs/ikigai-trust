@@ -205,3 +205,102 @@ fn last_good_is_set_when_the_same_bytes_come_back() {
         "the check accepts the signer, so the last good set holds it"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Number 2: the design as changed on 2026-12-27.
+// ---------------------------------------------------------------------------------------
+
+/// The design's own example entry, with a key generated here.
+fn design_example(key_pem: &str) -> String {
+    format!(
+        "format = 1\n\n[[signer]]\npublisher = \"urn:iki:principal:name:acme\"\nkinds = \
+         [\"bundle\", \"script\"]\nsources = [\"url:https://example.org/scripts\"]\nceiling = \
+         []\nkey = \"\"\"\n{key_pem}\"\"\"\n"
+    )
+}
+
+#[test]
+fn a_publisher_is_a_principal_name() {
+    let rig = Rig::new();
+    let k = key();
+    rig.write_file(&design_example(&pem(&k)));
+    let st = script_statement(&id(&k));
+    assert!(st.contains("publisher urn:iki:principal:name:acme\n"));
+    let sig = sign(&k, st.as_bytes());
+    let record = check_script(&rig, &st, &sig, FETCHED).expect("the design's example loads");
+    assert_eq!(record["publisher"], "urn:iki:principal:name:acme");
+    // The older spelling is not accepted beside it, in the file or in the statement.
+    rig.write_file(
+        &design_example(&pem(&k)).replace("urn:iki:principal:name:", "urn:iki:publisher:name:"),
+    );
+    let e = check_script(&rig, &st, &sig, FETCHED).unwrap_err();
+    assert_eq!(denied(&e), say::not_accepted(&id(&k)));
+    rig.write_file(&design_example(&pem(&k)));
+    let old = st.replace("urn:iki:principal:name:", "urn:iki:publisher:name:");
+    let sig = sign(&k, old.as_bytes());
+    let e = check_script(&rig, &old, &sig, FETCHED).unwrap_err();
+    assert!(
+        matches!(e, Error::InvalidArgument { ref name, .. } if name == "statement"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn an_application_value_must_be_the_base64_of_64_bytes() {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let rig = Rig::new();
+    let k = key();
+    rig.write_file(&file(&[entry(&pem(&k), "acme", &["application"], &[SRC])]));
+    let name = "notes";
+    let signed = format!("ikigai-application-v1\n{name}\nb3:{}", "c".repeat(64));
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let good = b64.encode(k.sign(signed.as_bytes()).to_bytes());
+    assert_eq!(good.len(), 88);
+    let check = |value: &[u8]| {
+        rig.check(
+            "application",
+            &[
+                ("name", name.as_bytes()),
+                ("signer", id(&k).as_bytes()),
+                ("algorithm", b"ed25519"),
+                ("value", value),
+                ("in", signed.as_bytes()),
+                ("source", FETCHED.as_bytes()),
+            ],
+        )
+    };
+    check(good.as_bytes()).expect("the padded base64 of 64 bytes");
+    let mut last_bits = good.clone().into_bytes();
+    // The 86th character with a low bit set: not the canonical encoding of 64 bytes.
+    last_bits[85] = if last_bits[85] == b'B' { b'C' } else { b'B' };
+    let bad: Vec<Vec<u8>> = vec![
+        good.trim_end_matches('=').as_bytes().to_vec(),
+        format!("{good}=").into_bytes(),
+        good[..84].to_string().into_bytes(),
+        b64.encode([7u8; 63]).into_bytes(),
+        b64.encode([7u8; 65]).into_bytes(),
+        good.replace('+', "-").replace('/', "_").into_bytes(),
+        format!("{}\" .\n<x> <y> \"z", &good[..80]).into_bytes(),
+        format!(" {}", &good[1..]).into_bytes(),
+        last_bits,
+        vec![0xff; 88],
+        "A".repeat(4096).into_bytes(),
+    ];
+    for value in bad {
+        let reads = store_reads(&rig);
+        let verifies = rig.verifies().len();
+        let e = check(&value).unwrap_err();
+        assert_eq!(
+            e,
+            Error::InvalidArgument {
+                name: "value".into(),
+                detail: say::value_not_ed25519(name),
+            },
+            "{:?}",
+            String::from_utf8_lossy(&value)
+        );
+        assert_eq!(store_reads(&rig), reads, "the trust set is not read");
+        assert_eq!(rig.verifies().len(), verifies, "nothing is verified");
+    }
+}

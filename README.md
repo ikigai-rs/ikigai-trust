@@ -59,7 +59,7 @@ format = 1
 
 [[signer]]
 id = "sha256-…"                           # optional; checked against the key
-publisher = "urn:iki:publisher:name:acme"
+publisher = "urn:iki:principal:name:acme"
 kinds = ["bundle", "script"]
 sources = ["git:https://github.com/acme/components", "dir:/srv/bundles"]
 ceiling = []

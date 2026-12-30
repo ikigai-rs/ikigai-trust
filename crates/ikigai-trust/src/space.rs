@@ -754,10 +754,11 @@ impl Check {
         let signer = needed(arg_str(inv, "signer", MAX_SMALL)?, "signer", kind)?;
         let value = match inv.optional_arg("value")? {
             None | Some([]) => return Err(denied(say::missing_signature(name))),
-            Some(v) if v.len() > MAX_SMALL || std::str::from_utf8(v).is_err() => {
-                return Err(invalid("value", say::sig_unusable(name)))
-            }
-            Some(v) => std::str::from_utf8(v).expect("checked above"),
+            // 88 characters of padded standard base64 that decode to 64 bytes, or nothing
+            // else: before the trust set is read, the same for every id. The graph is built
+            // as text, and the base64 alphabet holds no quote, backslash or line break.
+            Some(v) if is_ed25519_value(v) => std::str::from_utf8(v).expect("ASCII"),
+            Some(_) => return Err(invalid("value", say::value_not_ed25519(name))),
         };
         let algorithm = needed(arg_str(inv, "algorithm", MAX_SMALL)?, "algorithm", kind)?;
         let source_text = needed(arg_str(inv, "source", source::MAX_SOURCE)?, "source", kind)?;
@@ -817,6 +818,23 @@ impl Check {
             &checked,
         ))
     }
+}
+
+/// Whether `value` is the padded standard base64 (RFC 4648) of 64 bytes: 88 characters of
+/// `A`-`Z`, `a`-`z`, `0`-`9`, `+` and `/`, the last two `==`. The 86th character carries
+/// the last four bits of the 64th byte, so its two low bits must be zero, or the text would
+/// not be the one canonical encoding of 64 bytes.
+fn is_ed25519_value(value: &[u8]) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let Some(body) = value.strip_suffix(b"==") else {
+        return false;
+    };
+    value.len() == 88
+        && body.iter().all(|c| ALPHABET.contains(c))
+        && ALPHABET
+            .iter()
+            .position(|c| *c == body[85])
+            .is_some_and(|six| six & 0b11 == 0)
 }
 
 /// `"ikigai-application-v1\n" ‖ name ‖ "\n" ‖ b3: and 64 lowercase hex digits`, and nothing

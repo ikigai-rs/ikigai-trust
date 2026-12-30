@@ -51,7 +51,7 @@ fn signer_iri(id: &str) -> Iri {
 fn new_entry(public: &str, kinds: Vec<Kind>, sources: Vec<String>) -> command::Entry {
     command::Entry {
         key: public.to_string(),
-        publisher: "urn:iki:publisher:name:acme".into(),
+        publisher: "urn:iki:principal:name:acme".into(),
         kinds,
         sources,
         ceiling: vec![],
@@ -272,7 +272,7 @@ fn a_known_and_an_unknown_id_cost_the_same_reads_after_a_change() {
 fn with_ceiling(scope: &str) -> String {
     let k = key();
     format!(
-        "format = 1\n\n[[signer]]\npublisher = \"urn:iki:publisher:name:acme\"\nkinds = [\"script\"]\nceiling = [{scope:?}]\nkey = \"\"\"\n{}\"\"\"\n",
+        "format = 1\n\n[[signer]]\npublisher = \"urn:iki:principal:name:acme\"\nkinds = [\"script\"]\nceiling = [{scope:?}]\nkey = \"\"\"\n{}\"\"\"\n",
         pem(&k)
     )
 }
